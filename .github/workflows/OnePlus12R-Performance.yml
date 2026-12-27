@@ -1,0 +1,59 @@
+name: OnePlus 12R crDroid 13 Performance
+'on':
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      INPUT_BUILD_PROFILE: "SM8550 | OnePlus 11 / 12R | crDroid"
+      INPUT_CLANG_CHOICE: "clang-r584948 (Android 17 / crDroid 13 era)"
+      INPUT_CPU_UCLAMP: "15"
+      INPUT_DEBUG_CHECKS: "Reduce"
+      INPUT_IO_SCHEDULER: "mq-deadline"
+      INPUT_KERNEL_BRANCH: "17.0"
+      INPUT_LTO: "Full"
+      INPUT_MGLRU: "Enable"
+      INPUT_OPTIMIZATION: "O3"
+      INPUT_PERFORMANCE_PROFILE: "Performance"
+      INPUT_RCU_LAZY: "Enable"
+      INPUT_ROOT_ADDONS: "SUSFS + NoMount (experimental)"
+      INPUT_ROOT_SOLUTION: "FinaSU (experimental)"
+      INPUT_SOURCE_COMMITS: "f16ccb99ccbb505d567daa37042df8c8a12bf05e 619aa2aab4788b7f2d1fbf66f02ac5d3b6f31e55"
+      INPUT_SWAPPINESS: "80"
+      INPUT_TCP_BBR: "Enable"
+      INPUT_ZRAM: "lz4"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: AzusaMyo/OPSM8550-Kernel-Builder
+          ref: b975c266bdb4aa6dcc96e33bf519b6dc7fda58f4
+          persist-credentials: false
+      - name: Check all tuning overrides
+        run: |
+          python3 scripts/kernel_tuning.py plan | tee tuning.json
+          jq -e '.tag == "Performance-d90b337b8d"' tuning.json
+      - name: Prepare hosted runner for Full LTO
+        run: |
+          echo 'CONFIG_LTO_CLANG_FULL=y' > "$RUNNER_TEMP/lto-reservation"
+          bash scripts/prepare-build-storage.sh "$RUNNER_TEMP/lto-reservation"
+      - name: Build and verify AnyKernel package
+        run: |
+          export LOCAL_BUILD_ROOT="$RUNNER_TEMP/oneplus"
+          bash scripts/build-local.sh --install-deps
+          mkdir result
+          cp "$LOCAL_BUILD_ROOT"/build.*/release-assets/* result/
+          cp "$LOCAL_BUILD_ROOT"/build.*/plan.json result/
+          cd result
+          sha256sum -c SHA256SUMS
+          unzip -t *.zip
+          unzip -p *.zip performance.sh > performance.sh
+          unzip -p *.zip build-info.json | jq -e '.susfs_version == "2.4.0" and .nomount_version == "24" and .kernelsu_ref == "v2.1.1"'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: OnePlus12R-Performance-d90b337b8d
+          path: result/
+          if-no-files-found: error
+          compression-level: 0
