@@ -54,6 +54,30 @@ jobs:
           bash scripts/prepare-build-storage.sh "$RUNNER_TEMP/lto-reservation"
       - name: Build and verify AnyKernel package
         run: |
+          # SUSFS 2.4.0 lacks the FUSE helper. Leave uncached entries visible.
+          cat >> scripts/patches/finasu-netisolate-stack.patch <<'COMPAT'
+
+          diff --git a/kernel/feature/path_hide.c b/kernel/feature/path_hide.c
+          --- a/kernel/feature/path_hide.c
+          +++ b/kernel/feature/path_hide.c
+          @@ -35,7 +35,6 @@
+           #include <asm/unistd.h>
+           
+           #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+          -extern bool susfs_is_fuse_dirent_sus_path(struct super_block *sb, u64 ino);
+           #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+           extern bool susfs_is_inode_sus_path(struct mnt_idmap *idmap, struct inode *inode);
+           #else
+          @@ -935,7 +934,7 @@
+               bool hidden;
+           
+               if (!inode)
+          -        return susfs_is_fuse_dirent_sus_path(sb, ino);
+          +        return false; /* No cached inode. Keep this entry visible on SUSFS 2.4.0. */
+           #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+               hidden = susfs_is_inode_sus_path(file_mnt_idmap(dir), inode);
+           #else
+          COMPAT
           export LOCAL_BUILD_ROOT="$RUNNER_TEMP/oneplus"
           cat > scripts/bhb.sh <<'GUARD'
           set -eu
