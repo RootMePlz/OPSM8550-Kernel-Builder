@@ -1,0 +1,155 @@
+name: OnePlus 12R crDroid 13 Adaptive FinaSU 2.2.1 Networking
+'on':
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      INPUT_BUILD_PROFILE: "SM8550 | OnePlus 11 / 12R | crDroid"
+      INPUT_CLANG_CHOICE: "clang-r584948 (Android 17 / crDroid 13 era)"
+      INPUT_CPU_UCLAMP: "15"
+      INPUT_DEBUG_CHECKS: "Reduce"
+      INPUT_IO_SCHEDULER: "mq-deadline"
+      INPUT_KERNEL_BRANCH: "17.0"
+      INPUT_LTO: "Full"
+      INPUT_MGLRU: "Enable"
+      INPUT_OPTIMIZATION: "O3"
+      INPUT_PERFORMANCE_PROFILE: "Performance"
+      INPUT_RCU_LAZY: "Enable"
+      INPUT_ROOT_ADDONS: "SUSFS + NoMount (experimental)"
+      INPUT_ROOT_SOLUTION: "FinaSU (experimental)"
+      INPUT_SOURCE_COMMITS: "f16ccb99ccbb505d567daa37042df8c8a12bf05e 619aa2aab4788b7f2d1fbf66f02ac5d3b6f31e55"
+      INPUT_SWAPPINESS: "80"
+      INPUT_TCP_BBR: "Enable"
+      INPUT_ZRAM: "lz4"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: AzusaMyo/OPSM8550-Kernel-Builder
+          ref: b975c266bdb4aa6dcc96e33bf519b6dc7fda58f4
+          persist-credentials: false
+      - name: Verify FinaSU release pair and pin the driver
+        run: |
+          python3 - <<'PIN'
+          import json
+          from pathlib import Path
+          path = Path("scripts/config/pins.json")
+          pins = json.loads(path.read_text())
+          assert pins["finasu"]["commit"] == "19ab34b16668c09dc62a544b1d6f500712c61807"
+          pins["finasu"].update({'release': 'v2.2.1', 'commit': '1da3052fbf4020d8887cd405555512fb7f7e42b6', 'manager_apk': 'FinaSU_v2.2.1_33463-release.apk', 'manager_url': 'https://github.com/LyraVoid/FinaSU/releases/download/v2.2.1/FinaSU_v2.2.1_33463-release.apk', 'manager_apk_sha256': 'bd5d400c924ffd3d04065ffa03c648eb50dea50385c7a7fa0cfbeac02ae9cea8'})
+          path.write_text(json.dumps(pins, indent=2) + "\n")
+          PIN
+          curl -fsSL --retry 3 "https://github.com/LyraVoid/FinaSU/releases/download/v2.2.1/FinaSU_v2.2.1_33463-release.apk" -o "$RUNNER_TEMP/manager.apk"
+          echo "bd5d400c924ffd3d04065ffa03c648eb50dea50385c7a7fa0cfbeac02ae9cea8  $RUNNER_TEMP/manager.apk" | sha256sum -c -
+      - name: Check all tuning overrides
+        run: |
+          python3 scripts/kernel_tuning.py plan | tee tuning.json
+          jq -e '.tag == "Performance-d90b337b8d"' tuning.json
+      - name: Prepare hosted runner for Full LTO
+        run: |
+          echo 'CONFIG_LTO_CLANG_FULL=y' > "$RUNNER_TEMP/lto-reservation"
+          bash scripts/prepare-build-storage.sh "$RUNNER_TEMP/lto-reservation"
+      - name: Build and verify AnyKernel package
+        run: |
+          # SUSFS 2.4.0 lacks the FUSE helper. Leave uncached entries visible.
+          cat >> scripts/patches/finasu-netisolate-stack.patch <<'COMPAT'
+
+          diff --git a/kernel/feature/path_hide.c b/kernel/feature/path_hide.c
+          --- a/kernel/feature/path_hide.c
+          +++ b/kernel/feature/path_hide.c
+          @@ -35,7 +35,6 @@
+           #include <asm/unistd.h>
+           
+           #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+          -extern bool susfs_is_fuse_dirent_sus_path(struct super_block *sb, u64 ino);
+           #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+           extern bool susfs_is_inode_sus_path(struct mnt_idmap *idmap, struct inode *inode);
+           #else
+          @@ -935,7 +934,7 @@
+               bool hidden;
+           
+               if (!inode)
+          -        return susfs_is_fuse_dirent_sus_path(sb, ino);
+          +        return false; /* No cached inode. Keep this entry visible on SUSFS 2.4.0. */
+           #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+               hidden = susfs_is_inode_sus_path(file_mnt_idmap(dir), inode);
+           #else
+          COMPAT
+          export LOCAL_BUILD_ROOT="$RUNNER_TEMP/oneplus"
+          cat > scripts/bhb.sh <<'GUARD'
+          set -eu
+          file=kernel/bpf/syscall.c
+          echo "c08348bf70524e104ef5ba6df963a4ef14eab14ea2f87c39c9c59d3ecf2059cc  $file" | sha256sum -c -
+          python3 - <<'PYGUARD'
+          from pathlib import Path
+          p = Path('kernel/bpf/syscall.c')
+          s = p.read_text()
+          anchor = 'if (CHECK_ATTR(BPF_PROG_LOAD))'
+          assert s.count(anchor) == 1
+          guard = """/* Keep Android BPF map access separate from loading new programs. */
+          \tif (!bpf_capable()) {
+          \t\tpr_info_once("BPF: denied unprivileged BPF_PROG_LOAD (BHB hardening)\\n");
+          \t\treturn -EPERM;
+          \t}
+
+          \t"""
+          p.write_text(s.replace(anchor, guard + anchor))
+          PYGUARD
+          scripts/config --file out/.config -e BPF_UNPRIV_DEFAULT_OFF -e MITIGATE_SPECTRE_BRANCH_HISTORY
+          git diff -- "$file" > "$GITHUB_WORKSPACE/bhb.patch"
+          # Android 5.15 LTS BBRv3 backport, pinned by source and content.
+          patchfile="$GITHUB_WORKSPACE/bbr3.patch"
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/WildKernels/kernel_patches/7f5ba866e73342202c57ab5ad5f158dc293a504b/common/bbrv3/0001-net-tcp-backport-BBRv3-to-android13-5.15-lts.patch -o "$patchfile"
+          echo "436c4e5a6e9cdc137e9e7440f1ef3a12d8b96f8dea58720f8c2ef861230dbdff  $patchfile" | sha256sum -c -
+          git apply --check "$patchfile"
+          git apply --whitespace=nowarn "$patchfile"
+          python3 - <<'TUNE'
+          from pathlib import Path
+          def change(filename, old, new):
+              p = Path(filename)
+              s = p.read_text()
+              assert s.count(old) == 1, filename
+              p.write_text(s.replace(old, new))
+          # The port allocates congestion state separately. Handle allocation failure.
+          p = 'net/ipv4/tcp_bbr3.c'
+          a = 'static void bbr3_cwnd_event(struct sock *sk, enum tcp_ca_event event)\n{\n\tstruct tcp_sock *tp = tcp_sk(sk);\n\tstruct bbr3 *bbr = bbr3_get_priv(sk);'
+          change(p, a, a + '\n\n\tif (unlikely(!bbr || !bbr->initialized))\n\t\treturn;')
+          change(p, 'bbr = kmalloc(sizeof(struct bbr3), GFP_ATOMIC);', '*bbr3_ptr = NULL;\n\tbbr = kmalloc(sizeof(struct bbr3), GFP_ATOMIC);')
+          a = 'net->ipv4.sysctl_tcp_invalid_ratelimit = HZ/2;'
+          change('net/ipv4/tcp_ipv4.c', a, a + '\n\tnet->ipv4.sysctl_tcp_rfc1337 = 1;')
+          change('kernel/bpf/core.c', 'int bpf_jit_harden   __read_mostly;', 'int bpf_jit_harden   __read_mostly = 1;')
+          TUNE
+          scripts/config --file out/.config -e NET_SCH_CAKE -e NET_SCH_FQ_CODEL -e NET_SCH_FQ -e NET_SCH_DEFAULT -d DEFAULT_PFIFO_FAST -e DEFAULT_FQ -e FUSE_BPF -e TCP_CONG_BBR3 -e RANDOMIZE_KSTACK_OFFSET_DEFAULT -d ZRAM_DEF_COMP_LZORLE -e ZRAM_DEF_COMP_LZ4
+          GUARD
+          sed -i '/^make .* olddefconfig$/i bash "$SCRIPT_DIR/bhb.sh"' scripts/compile-kernel.sh
+          sed -i '/^make .* olddefconfig$/a require_config_enabled out/.config CONFIG_BPF_UNPRIV_DEFAULT_OFF\nrequire_config_enabled out/.config CONFIG_MITIGATE_SPECTRE_BRANCH_HISTORY' scripts/compile-kernel.sh
+          grep -F 'bash "$SCRIPT_DIR/bhb.sh"' scripts/compile-kernel.sh
+          bash scripts/build-local.sh --install-deps
+          mkdir result
+          cp "$LOCAL_BUILD_ROOT"/build.*/release-assets/* result/
+          cp "$LOCAL_BUILD_ROOT"/build.*/plan.json result/
+          cp "$LOCAL_BUILD_ROOT"/build.*/bhb.patch result/
+          cp "$LOCAL_BUILD_ROOT"/build.*/sm8550/out/.config result/kernel.config
+          grep -Fx 'CONFIG_BPF_UNPRIV_DEFAULT_OFF=y' result/kernel.config
+          grep -Fx 'CONFIG_MITIGATE_SPECTRE_BRANCH_HISTORY=y' result/kernel.config
+          grep -aFq 'denied unprivileged BPF_PROG_LOAD' result/Image-*
+          grep -Fx 'CONFIG_DEFAULT_NET_SCH="fq"' result/kernel.config
+          for option in NET_SCH_CAKE NET_SCH_FQ_CODEL NET_SCH_DEFAULT DEFAULT_FQ FUSE_FS FUSE_BPF TCP_CONG_BBR3 RANDOMIZE_KSTACK_OFFSET_DEFAULT ZRAM_DEF_COMP_LZ4 UCLAMP_TASK_GROUP SLAB_FREELIST_HARDENED HARDENED_USERCOPY INIT_ON_ALLOC_DEFAULT_ON NET_SCH_FQ; do
+            grep -Fx "CONFIG_${option}=y" result/kernel.config
+          done
+          grep -aFq bbr3 result/Image-*
+          cp "$LOCAL_BUILD_ROOT"/build.*/bbr3.patch result/
+          cd result
+          sha256sum -c SHA256SUMS
+          unzip -t *.zip
+          unzip -p *.zip performance.sh > performance.sh
+          unzip -p *.zip build-info.json | jq -e '.susfs_version == "2.4.0" and .nomount_version == "24" and .kernelsu_ref == "v2.2.1" and .kernelsu_commit == "1da3052fbf4020d8887cd405555512fb7f7e42b6" and .manager_apk_sha256 == "bd5d400c924ffd3d04065ffa03c648eb50dea50385c7a7fa0cfbeac02ae9cea8"'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: OnePlus12R-Adaptive-FQ-CAKE-FinaSU221
+          path: result/
+          if-no-files-found: error
+          compression-level: 0
