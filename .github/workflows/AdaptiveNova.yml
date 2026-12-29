@@ -1,6 +1,12 @@
-name: OnePlus 12R crDroid 13 Adaptive Nova KPM Networking
+name: OnePlus 12R crDroid 13.2 Adaptive Nova KPM - Aston 20261228
 'on':
   workflow_dispatch:
+    inputs:
+      net_extras:
+        description: 'Include IPSet and IPv6 NAT (no automatic firewall or routing changes)'
+        required: false
+        default: false
+        type: boolean
 permissions:
   contents: read
 jobs:
@@ -10,7 +16,8 @@ jobs:
     env:
       INPUT_BUILD_PROFILE: "SM8550 | OnePlus 11 / 12R | crDroid"
       INPUT_CLANG_CHOICE: "clang-r584948 (Android 17 / crDroid 13 era)"
-      INPUT_CPU_UCLAMP: "15"
+      INPUT_CPU_UCLAMP: "20"
+      NET_EXTRAS: ${{ inputs.net_extras && 'true' || 'false' }}
       INPUT_DEBUG_CHECKS: "Reduce"
       INPUT_IO_SCHEDULER: "mq-deadline"
       INPUT_KERNEL_BRANCH: "17.0"
@@ -36,16 +43,86 @@ jobs:
           jq '.susfs.v24_commits["gki-android14-5.15"]="337dc484ecbb971aa897282b559c5fd76cd9f945"' scripts/config/pins.json > pins.tmp
           mv pins.tmp scripts/config/pins.json
           # NoMount v2.4.1. Without this pin the builder takes whatever master holds.
+          # shellcheck disable=SC2016
           sed -i 's/^    NOMOUNT_REF="$NOMOUNT_PIN_REF"$/&\n    NOMOUNT_COMMIT="76dd549067e6b17eab588fd16cb88984cbe1f517"/' scripts/lib/root-source.sh
           grep -Fq 'NOMOUNT_COMMIT="76dd549067e6b17eab588fd16cb88984cbe1f517"' scripts/lib/root-source.sh
           jq -e '.susfs.v24_commits["gki-android14-5.15"] == "337dc484ecbb971aa897282b559c5fd76cd9f945"' scripts/config/pins.json
           # Report (without failing) when SUSFS has moved past the pinned commit.
           latest=$(timeout 60 git ls-remote https://gitlab.com/simonpunk/susfs4ksu.git refs/heads/gki-android14-5.15 | cut -f1) || latest=
           if [ "$latest" = 337dc484ecbb971aa897282b559c5fd76cd9f945 ]; then echo "::notice::SUSFS pin is the newest commit"; else echo "::warning::SUSFS branch head is ${latest:-unknown}, build uses 337dc484"; fi
+      - name: Verify Nova v3.0.0 arm64 manager and signing certificate
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Both the tag's uapi/supercall.h and the builtin-new commit declare UAPI 6.
+          apk=https://github.com/SukiSU-Nova/SukiSU-Nova/releases/download/v3.0.0/SukiSU_Nova_v3.0.0_35000-arm64-v8a-release.apk
+          sha=1202adb835a64d8b3df703da7884a2966f8728c131cffb29fb5f48d31d81ac85
+          cert=947ae944f3de4ed4c21a7e4f7953ecf351bfa2b36239da37a34111ad29993eef
+          curl -fsSL --retry 3 "$apk" -o "$RUNNER_TEMP/Nova.apk"
+          echo "$sha  $RUNNER_TEMP/Nova.apk" | sha256sum -c -
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
+          "$signer" verify --print-certs "$RUNNER_TEMP/Nova.apk" | grep -Fx "Signer #1 certificate SHA-256 digest: $cert"
+          jq -n --arg url "$apk" --arg sha "$sha" --arg cert "$cert" \
+            '{version:"v3.0.0",abi:"arm64-v8a",uapi:6,apk:$url,sha256:$sha,certificate_sha256:$cert,kernel_commit:"5a3ec4145059ed2c4f22c70a16a28a616e104c33"}' > nova-reference.json
+      - name: Set 20% profile, enforce BBRv3 plan and check Aston 20261228 before flashing
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq '.runtime.cpu_uclamp += ["20"]' scripts/config/performance.json > menu.tmp
+          mv menu.tmp scripts/config/performance.json
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('scripts/kernel_tuning.py')
+          s=p.read_text()
+          # Keep apply, verification and packaging in agreement after olddefconfig.
+          for old,new in [('DEFAULT_BBR="y"', 'DEFAULT_BBR="n", DEFAULT_BBR3="y", TCP_CONG_BBR3="y", TCP_CONG_CUBIC="y"'), ('\'"bbr"\'', '\'"bbr3"\'')]:
+              if s.count(old)!=1:
+                  raise SystemExit('Unexpected tuning implementation')
+              s=s.replace(old,new)
+          p.write_text(s)
+          # Keep the upstream Android and slot checks. Narrow the installer to the tested ROM.
+          p=Path('scripts/templates/check-android.sh')
+          p.write_text(p.read_text().rstrip()+' || exit 1\n')
+          PY
+          cat >> scripts/templates/check-android.sh <<'CHECK'
+          # Match the installed ROM even when recovery reports its own build properties.
+          aston_props() {
+            if [ "$1" = true ]; then
+              echo "ro.system.build.date.utc=$(getprop ro.system.build.date.utc)"
+              echo "ro.crdroid.device=$(getprop ro.crdroid.device)"
+            fi
+            for prop in /system/build.prop /system/etc/build.prop /system_root/system/build.prop /system/system/build.prop /system_root/build.prop; do
+              [ -r "$prop" ] || continue
+              grep -E '^ro[.](system[.]build[.]date[.]utc|crdroid[.]device)=' "$prop"
+            done
+          }
+          aston_props "$1" | awk '
+            /^ro[.]system[.]build[.]date[.]utc=./ {date=1; if ($0!="ro.system.build.date.utc=1798416588") bad=1}
+            /^ro[.]crdroid[.]device=./ {device=1; if ($0!="ro.crdroid.device=aston") bad=1}
+            END {exit (bad || !date || !device)}' || {
+              echo 'Expected mounted Aston crDroid 13.2 build 20261228. Aborting before flash.'
+              exit 1
+          }
+          echo 'Verified Aston crDroid 13.2 20261228.'
+          CHECK
+          cat > vendor-check <<'CHECK'
+          # Verify the active slot's original first-stage modules before modifying boot.
+          vb="/dev/block/by-name/vendor_boot$SLOT"
+          [ -b "$vb" ] || vb="/dev/block/bootdevice/by-name/vendor_boot$SLOT"
+          [ -b "$vb" ] || abort "Cannot read the active vendor_boot partition"
+          vbhash=$(sha256sum "$vb") || abort "Cannot hash active vendor_boot"
+          [ "${vbhash%% *}" = 6e4cd444d1e0782444647f1d2a068056db6c06018ce236226ac7a83eed39bf3b ] ||
+            abort "Expected Aston 20261228 stock vendor_boot. Boot not modified."
+          ui_print "Aston vendor_boot verified"
+          CHECK
+          sed -i '/^esac;$/r vendor-check' scripts/templates/anykernel.sh
+          test "$(grep -c 'Aston vendor_boot verified' scripts/templates/anykernel.sh)" = 1
+          sh -n scripts/templates/anykernel.sh
+          sh -n scripts/templates/check-android.sh
       - name: Check all tuning overrides
         run: |
           python3 scripts/kernel_tuning.py plan | tee tuning.json
-          jq -e '.tag == "Performance-d90b337b8d"' tuning.json
+          jq -e '.tag == "Performance-df1a4f99a2"' tuning.json
       - name: Prepare hosted runner for Full LTO
         run: |
           echo 'CONFIG_LTO_CLANG_FULL=y' > "$RUNNER_TEMP/lto-reservation"
@@ -133,9 +210,40 @@ jobs:
             echo "::error::SUSFS symbol hiding would remove SukiSU KPM symbols"
             exit 1
           fi
+          # Apply before olddefconfig and before the builder's package verification.
+          scripts/config --file out/.config -d DEFAULT_BBR -e DEFAULT_BBR3 -e TCP_CONG_CUBIC -d MODULE_SIG_SHA1 -e MODULE_SIG_SHA256 -e CRYPTO_SHA1 -e CRYPTO_SHA256
+          if [ "$NET_EXTRAS" = true ]; then
+            scripts/config --file out/.config -e IP6_NF_NAT -e IP_SET -e IP_SET_HASH_IP -e IP_SET_HASH_NET -e IP_SET_HASH_IPPORT -e IP_SET_BITMAP_IP -e IP_SET_LIST_SET -e NETFILTER_XT_SET
+          fi
+          python3 - <<'FALLBACK'
+          from pathlib import Path
+          p = Path('net/ipv4/tcp_cong.c')
+          s = p.read_text()
+          old = 'return tcp_set_default_congestion_control(&init_net,\n' + '\t'*6 + '  CONFIG_DEFAULT_TCP_CONG);'
+          if s.count(old) != 1:
+              raise SystemExit("Unexpected 5.15 TCP default initializer")
+          p.write_text(s.replace(old, '''int ret = tcp_set_default_congestion_control(&init_net, CONFIG_DEFAULT_TCP_CONG);
+
+                  if (ret) {
+                          pr_warn("TCP: BBRv3 unavailable, trying BBR\\n");
+                          ret = tcp_set_default_congestion_control(&init_net, "bbr");
+                  }
+                  if (ret) {
+                          pr_warn("TCP: BBR unavailable, trying CUBIC\\n");
+                          ret = tcp_set_default_congestion_control(&init_net, "cubic");
+                  }
+                  return ret;'''))
+          FALLBACK
+          grep -Fx 'BRANCH=android13-5.15' build.config.constants
+          grep -Fq 'KSU_EXPECTED_HASH := 947ae944f3de4ed4c21a7e4f7953ecf351bfa2b36239da37a34111ad29993eef' "$KSU_KERNEL_DIR/Makefile"
+          grep -Eq '^#define KERNEL_SU_UAPI_VERSION +6$' "$KSU_KERNEL_DIR/include/uapi/supercall.h"
+          git diff -- net/ipv4/tcp_cong.c > "$GITHUB_WORKSPACE/tcp-default.patch"
           GUARD
+          # shellcheck disable=SC2016
           sed -i '/^make .* olddefconfig$/i bash "$SCRIPT_DIR/bhb.sh"' scripts/compile-kernel.sh
+          # shellcheck disable=SC2016
           sed -i '/^make .* olddefconfig$/a require_config_enabled out/.config CONFIG_BPF_UNPRIV_DEFAULT_OFF\nrequire_config_enabled out/.config CONFIG_MITIGATE_SPECTRE_BRANCH_HISTORY\nfor feature in ENABLE_LOG PRIORITY_UID_FILTER SUS_MAP OPEN_REDIRECT HIDE_KSU_SUSFS_SYMBOLS SPOOF_CMDLINE_OR_BOOTCONFIG SPOOF_UNAME SUS_KSTAT SUS_MOUNT SUS_PATH; do require_config_enabled out/.config CONFIG_KSU_SUSFS_$feature; done\nrequire_config_enabled out/.config CONFIG_UNICODE' scripts/compile-kernel.sh
+          # shellcheck disable=SC2016
           grep -F 'bash "$SCRIPT_DIR/bhb.sh"' scripts/compile-kernel.sh
           bash scripts/build-local.sh --install-deps
           mkdir result
@@ -157,9 +265,284 @@ jobs:
           cp "$LOCAL_BUILD_ROOT"/build.*/bbr3.patch "$LOCAL_BUILD_ROOT"/build.*/ptrace.patch "$LOCAL_BUILD_ROOT"/build.*/unicode.patch result/
           cd result
           sha256sum -c SHA256SUMS
-          unzip -t *.zip
-          unzip -p *.zip performance.sh > performance.sh
-          unzip -p *.zip build-info.json | jq -e '.kpm_enabled == true and .susfs_version == "2.4.0" and .susfs_commit == "337dc484ecbb971aa897282b559c5fd76cd9f945" and .kernelsu_commit == "5a3ec4145059ed2c4f22c70a16a28a616e104c33" and .nomount_commit == "76dd549067e6b17eab588fd16cb88984cbe1f517" and (.nomount_version | length > 0)'
+          unzip -t ./*.zip
+          unzip -p ./*.zip performance.sh > "$RUNNER_TEMP/performance.sh"
+          cp "$RUNNER_TEMP/performance.sh" performance.sh
+          unzip -p ./*.zip build-info.json | jq -e '.kpm_enabled == true and .susfs_version == "2.4.0" and .susfs_commit == "337dc484ecbb971aa897282b559c5fd76cd9f945" and .kernelsu_commit == "5a3ec4145059ed2c4f22c70a16a28a616e104c33" and .nomount_commit == "76dd549067e6b17eab588fd16cb88984cbe1f517" and (.nomount_version | length > 0)'
+      - name: Check stock exports, CRCs, BTF, vermagic, embedded configuration and effective O3
+        shell: bash
+        run: |
+          set -euo pipefail
+          export KOUT
+          KOUT=$(realpath "$RUNNER_TEMP"/oneplus/build.*/sm8550/out)
+          jq -e --slurpfile pin nova-reference.json '
+            (.kernelsu_uapi_version|tonumber)==$pin[0].uapi and .kernelsu_commit==$pin[0].kernel_commit
+            and (.kernel_commit+" "+.modules_commit)==env.INPUT_SOURCE_COMMITS
+            and .kpm_patch_version=="0.14.0-abi2"
+            and .clang=="clang-r584948" and .performance.runtime.cpu_uclamp=="20"' result/build-info.json
+          grep -aFq "$(jq -r .certificate_sha256 nova-reference.json)" result/Image-*
+          cp nova-reference.json result/
+          cp "$RUNNER_TEMP"/oneplus/build.*/tcp-default.patch result/
+          python3 - <<'AUDIT' | tee result/compatibility.txt
+          """Compare one arm64 crDroid 5.15 raw Image with the supplied Adaptive Nova Image."""
+          import functools, hashlib, json, re, struct
+          from pathlib import Path
+
+          REF = 'b53a68de673a808604d8b6159dc53b78591a0bebe7f8e47fc88bddfb9f8c5515'
+          EXPECTED = ('22ea3e9633a303add810e604eec1d69f23e8b7c04caa66c43f965d1ede59facc', 'e7d13af7117caee1c3725e28dc420b16bd6476eeb0b5e39a31aff608bbef4648', '217bd1cba39a34653be564d5764f3dafd7fc4e4294d5abd05f9cc30693b46471')
+          WATCH = 'task_struct module cpufreq_policy cgroup_subsys_state css_set tcp_sock tcp_skb_cb rate_sample net_device sock sk_buff wiphy inode super_block file mm_struct vm_area_struct page kmem_cache device dma_buf iommu_domain'.split()
+
+          def digest(data):
+              return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+          def layouts(d):
+              # Parse the embedded BTF, with no dependency on compiler-specific type IDs.
+              p = d.index(b'\x9f\xeb\x01\0\x18\0\0\0')
+              h, start, length, off, size = struct.unpack_from('<5I', d, p + 4)
+              strings = d[p+h+off:p+h+off+size]
+              def name(i):
+                  return strings[i:strings.index(0, i)].decode()
+              types, selected = [None], {}
+              i = p + h + start
+              end = i + length
+              while i < end:
+                  key, info, val = struct.unpack_from('<III', d, i)
+                  k, n = (info >> 24) & 31, info & 65535
+                  if k == 4 and name(key) in WATCH:
+                      selected[name(key)] = len(types)
+                  types.append((k, val, i + 12, n))
+                  i += 12 + (0,4,0,12,12*n,12*n,8*n,0,0,0,0,0,0,8*n,4,12*n,0,4,0,12*n)[k]
+              if i != end or len(selected) != len(WATCH):
+                  raise ValueError('Invalid BTF or missing watched types: ' + str(set(WATCH)-selected.keys()))
+              @functools.lru_cache(None)
+              def shape(t):
+                  k, v, a, n = types[t]
+                  if k == 2:  # All pointers are 64 bits. Do not traverse their targets.
+                      return 'ptr64'
+                  if k in (8, 9, 10, 11, 18):
+                      return shape(v)
+                  if k == 3:
+                      element, _, count = struct.unpack_from('<III', d, a)
+                      return [shape(element), count]
+                  if k in (4, 5):
+                      fields = struct.iter_unpack('<III', d[a:a+n*12])
+                      return digest([k, v, [(name(key), bits, shape(child)) for key, child, bits in fields]])
+                  return [k, v]
+              return {key: shape(t) for key, t in selected.items()}
+
+          def exports(d):
+              # This linker layout has adjacent PREL32 ksymtab entries, u32 CRCs and names.
+              def entry(p):
+                  _, rel, ns = struct.unpack_from('<iii', d, p)
+                  start = p+4+rel
+                  if 0 < rel < 2**22 and (not ns or 0 < ns < 2**22):
+                      match = re.match(rb'([a-zA-Z0-9_]+)\0', d[start:start+512])
+                      if match:
+                          return match[1].decode(), min(start, p+8+ns) if ns else start
+              for anchor in re.finditer(b'module_layout\0', d):
+                  pos = anchor.start()
+                  low = max(0, pos-2**22) & ~3
+                  for j, (rel,) in enumerate(struct.iter_unpack('<i', d[low:pos & ~3])):
+                      p = low + j*4
+                      if p + rel != pos or not entry(p-4):
+                          continue
+                      a = p-4
+                      while entry(a-12):
+                          a -= 12
+                      b = a
+                      rows = []
+                      while (row := entry(b)):
+                          rows.append(row)
+                          b += 12
+                      if len(rows) < 1000 or b + len(rows)*4 != min(r[1] for r in rows):
+                          continue
+                      names = [r[0] for r in rows]
+                      if len(set(names)) != len(rows) or sum(x>y for x,y in zip(names,names[1:])) != 1:
+                          continue
+                      return dict(zip(names,struct.unpack_from(f'<{len(names)}I', d, b)))
+              raise ValueError('Unrecognized arm64 ksymtab/CRC layout')
+          # The source and compiler are pinned. Reject changes outside this profile.
+          import gzip, os, shlex, zipfile
+          out=Path(os.environ['KOUT'])
+          image, = Path('result').glob('Image-*')
+          d=image.read_bytes()
+          package, = Path('result').glob('*.zip')
+          with zipfile.ZipFile(package) as z:
+              if z.read('Image') != d:
+                  raise SystemExit('Installer Image differs from audited Image')
+          release='5.15.227-gf16ccb99ccbb'
+          magic=release+' SMP preempt mod_unload modversions aarch64'
+          if (out/'include/config/kernel.release').read_text().strip()!=release or (magic+'\0').encode() not in d:
+              raise SystemExit('Unexpected release or vermagic for the 20261228 modules')
+          cfg=Path('result/kernel.config').read_bytes()
+          start=d.index(b'IKCFG_ST')+8
+          if gzip.decompress(d[start:d.index(b'IKCFG_ED',start)])!=cfg:
+              raise SystemExit('Embedded kernel configuration mismatch')
+          settings=dict(re.findall(r'^CONFIG_(\w+)=(.*)$',cfg.decode(),re.M))
+          desired=dict(DEFAULT_BBR3='y',DEFAULT_TCP_CONG='"bbr3"',MODULE_SIG_SHA256='y',MODULE_SIG_HASH='"sha256"')
+          extras='IP_SET IP_SET_BITMAP_IP IP_SET_HASH_IP IP_SET_HASH_NET IP_SET_HASH_IPPORT IP_SET_LIST_SET NETFILTER_XT_SET IP6_NF_NAT'.split()
+          if os.environ['NET_EXTRAS']=='true':
+              desired.update(dict.fromkeys(extras,'y'), IP_SET_MAX='256')
+          for key,value in desired.items():
+              if settings.pop(key,None)!=value:
+                  raise SystemExit('Unexpected '+key+', wanted '+value)
+          # Compare the remaining assignments with the supplied run, excluding pahole's numeric version.
+          settings.pop('PAHOLE_VERSION',None)
+          if digest(settings)!='4aae10627e31001ff8a1dff95ab5d006fcd8cfbe0f4016442f641de5d2f0d2da':
+              raise SystemExit('Unplanned change in .config relative to run 52416714143. Inspect the config.')
+          print('Build settings match the allowed delta. IPSet / IPv6 NAT:',os.environ['NET_EXTRAS'])
+          for obj in ('init/main','kernel/sched/core','net/ipv4/tcp','net/ipv4/tcp_cong','net/ipv4/tcp_bbr3','mm/page_alloc'):
+              p=Path(obj)
+              cmd=(out/p.parent/('.'+p.name+'.o.cmd')).read_text().splitlines()[0]
+              opts=[s for s in shlex.split(cmd.split(' ;',1)[0]) if re.fullmatch(r'-O(?:[0-9]+|fast|s|z|g)?',s)]
+              if not opts or opts[-1]!='-O3' or 'clang' not in cmd:
+                  raise SystemExit('Unexpected compiler options for '+obj+': '+str(opts))
+              print(obj,opts,'effective -O3')
+          structs,symbols=layouts(d),exports(d)
+          base={k:v for k,v in symbols.items() if not k.startswith('ip_set_')}
+          if digest(structs)!=EXPECTED[0] or digest(sorted(base))!=EXPECTED[1] or digest(base)!=EXPECTED[2]:
+              raise SystemExit('A watched BTF layout, export name or CRC changed relative to Adaptive Nova #2')
+          if (len(base)!=len(symbols)) != (os.environ['NET_EXTRAS']=='true'):
+              raise SystemExit('Unexpected IPSet export state')
+          # Subtract the eight known additions in Adaptive Nova #2 to check all stock symbol/CRC pairs.
+          for name in 'tcp_plb_check_rehash tcp_get_plb_ctx tcp_plb_update_state tcp_plb_update_state_upon_rto sukisu_super_find_struct sukisu_super_container_of sukisu_compact_find_symbol sukisu_super_access'.split():
+              del base[name]
+          if len(base)!=15484 or digest(base)!='2d19e84c32dfeaa25453421da0d1d15c0b8db1c8d2f6c471a4b676a9626619f0':
+              raise SystemExit('Stock Aston export mismatch')
+          print('15484 stock exports and CRCs, 15492 reference exports and CRCs, 22 reference layouts verified.')
+          print('Existing BBR3 differences vs stock: tcp_sock, tcp_skb_cb and rate_sample. Test on device.')
+          AUDIT
+      - name: Package optional post-boot WALT checks and 600 ms launch profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p profile result/optional
+          cat > profile/module.prop <<'PROP'
+          id=aston_nova_uclamp
+          name=Aston Nova - optional launch tuning
+          version=1.0
+          versionCode=1
+          author=RootMePlz
+          description=20261228 only. Checks WALT after boot. Top-app 20%, temporary launch 25%. Tap Action for status.
+          PROP
+          touch profile/skip_mount
+          cat > profile/action.sh <<'STATUS'
+          #!/system/bin/sh
+          cat "${0%/*}/status.txt" 2>/dev/null || echo 'No status yet. Reboot with this module enabled and wait for boot completion.'
+          STATUS
+          cat > profile/service.sh <<'SERVICE'
+          #!/system/bin/sh
+          # Optional Nova late-start service. Nothing is run from the kernel installer.
+          MODDIR=${0%/*}
+          report="$MODDIR/status.txt"
+          umask 077
+          for _ in $(seq 1 150); do
+              [ "$(getprop sys.boot_completed)" = 1 ] && break
+              sleep 2
+          done
+          [ "$(getprop sys.boot_completed)" = 1 ] || exit 1
+          exec >"$report" 2>&1
+          echo "Aston 20261228 | $(uname -r)"
+          [ "$(getprop ro.crdroid.device)" = aston ] &&
+          [ "$(getprop ro.system.build.date.utc)" = 1798416588 ] &&
+          [ "$(uname -r)" = 5.15.227-gf16ccb99ccbb ] &&
+          [ "$(gzip -dc /proc/config.gz | sha256sum | cut -d' ' -f1)" = '@CONFIG_SHA@' ] ||
+              { echo 'ROM or kernel config mismatch. Profile skipped.'; exit 1; }
+          bad=0
+          for m in sched_walt qcom_cpufreq_hw msm_kgsl qca_cld3_kiwi_v2 rmnet_core; do
+              if grep -q "^$m .* Live " /proc/modules; then
+                  echo "$m loaded"
+              else
+                  echo "$m not observed live. Check module loading or radio state."
+                  case "$m" in sched_walt|qcom_cpufreq_hw) bad=1 ;; esac
+              fi
+          done
+          echo "Active TCP default: $(cat /proc/sys/net/ipv4/tcp_congestion_control)"
+          [ "$bad" = 0 ] || { echo 'Scheduler verification failed. No changes.'; exit 1; }
+          for base in /dev/cpuctl/top-app /sys/fs/cgroup/top-app; do
+              node="$base/cpu.uclamp.min"
+              [ -w "$node" ] && break
+          done
+          [ -w "$node" ] || { echo 'No writable top-app UCLAMP.'; exit 1; }
+          # Keep the existing maximum and never lower a higher floor.
+          can_raise() {
+              awk -v val="$1" -v goal="$2" -v limit="$3" 'BEGIN {
+                  exit !(val ~ /^[0-9]+([.][0-9]+)?$/ && val+0 < goal+0 &&
+                      (limit == "max" || (limit ~ /^[0-9]+([.][0-9]+)?$/ && goal+0 <= limit+0)))
+              }'
+          }
+          floor=$(cat "$node") || exit 1
+          if can_raise "$floor" 20 "$(cat "$base/cpu.uclamp.max")"; then
+              printf '20\n' >"$node" || exit 1
+              floor=$(cat "$node") || exit 1
+              case "$floor" in 20|20.00) ;; *) echo "Floor was overridden: $floor"; exit 1 ;; esac
+          fi
+          echo "Top-app floor: $floor. Launch target: 25% for 600 ms."
+          can_raise "$floor" 25 "$(cat "$base/cpu.uclamp.max")" || exit 0
+          # A single reader serializes boosts. Do not store activity data or fight the Power HAL.
+          logcat -b events -T 1 -v tag -s wm_create_activity:I wm_restart_activity:I 2>/dev/null |
+          while IFS= read -r event; do
+              case "$event" in *wm_create_activity*|*wm_restart_activity*) ;; *) continue ;; esac
+              [ ! -e "$MODDIR/disable" ] && [ ! -e "$MODDIR/remove" ] || break
+              [ "$(cat "$node")" = "$floor" ] || continue
+              can_raise "$floor" 25 "$(cat "$base/cpu.uclamp.max")" || continue
+              restore_floor() {
+                  case "$(cat "$node")" in 25|25.00) printf '%s\n' "$floor" >"$node" ;; esac
+              }
+              trap 'restore_floor; exit 0' HUP INT TERM
+              printf '25\n' >"$node" || break
+              sleep 0.6
+              restore_floor || break
+              trap - HUP INT TERM
+          done
+          echo 'Launch monitor stopped.'
+          SERVICE
+          sed -i "s/@CONFIG_SHA@/$(sha256sum result/kernel.config | cut -d' ' -f1)/" profile/service.sh
+          chmod 755 profile/*.sh
+          sh -n profile/service.sh
+          sh -n profile/action.sh
+          (cd profile && zip -q ../result/optional/Aston-Launch-Nova.zip module.prop action.sh service.sh skip_mount)
+          unzip -t result/optional/Aston-Launch-Nova.zip
+          cat > result/START-HERE.md <<'NOTES'
+          ## OnePlus 12R (aston) • crDroid 13.2 • 20261228 only
+
+          ROM file `crDroidAndroid-17.0-20261228-aston-v13.2.zip`
+          SHA-256 `5d378bdc0e1a077234cd51b70d5fd944e238b245d7e2a7c27f07cf5d4ee25964`
+
+          Extract the Actions download. Keep the matching stock boot image and a tested recovery path.
+          Only the top-level sm8550 ZIP is the kernel installer. It checks the installed build and
+          active vendor_boot before writing boot. Stop on a mismatch. Do not bypass these checks.
+          This build leaves vendor_boot, system_dlkm, vendor_dlkm and their existing signatures alone.
+          SHA-256 applies to future kernel module signing. The kernel falls back to BBR then CUBIC
+          if setting the BBRv3 default fails at initialization. Android may change the active default.
+          IPSet and IPv6 NAT add no rules. No thermal, modem, cache clearing or RAM cleaning changes.
+
+          After a successful boot check incoming and outgoing calls, SMS, mobile data, Wi-Fi,
+          Bluetooth, VPN and sleep. The release reference is Nova v3.0.0 arm64-v8a (UAPI 6).
+          See nova-reference.json for the URL, verified digest and signing identity. No APK is installed.
+          Optional: install optional/Aston-Launch-Nova.zip as a module in Nova, then reboot.
+          Tap the module Action to see the live WALT, GPU, WLAN, mobile data and TCP status.
+          The module checks this ROM, kernel configuration and scheduler before applying a 20%
+          top-app minimum and 600 ms launches at 25% where supported. Android can override these.
+          The listener reads filtered activity events locally and saves no activity names.
+          Disable the module and reboot to revert. The one-boot performance.sh is separate and manual.
+
+          ## Security review of the pinned sources
+
+          Android 13 common 5.15 base. The March, June, September and November 2026 Android bulletins
+          yielded 148 kernel commit references. In the source comparison 30 matched patched hunks,
+          116 had differing context, one had no diff, and one needed APIs absent here for disabled TLS.
+          The December 2026 bulletin has no generic kernel table. No new security level is claimed.
+          Review divergent changes separately. This image cannot deliver external Qualcomm driver or
+          firmware updates. The reference module review included 718 files across vendor_boot,
+          vendor_dlkm and system_dlkm (including duplicates). Real loading still needs device checks.
+          The build compares against the reference exports and 22 selected layouts. It cannot rule
+          out every ABI or behavioral issue. The existing three BBR3 TCP layout differences remain.
+          Initialization on free stays off because it changes the exported init_on_free CRC.
+          NOTES
+          echo "Build includes IPSet and IPv6 NAT: $NET_EXTRAS" >> result/START-HERE.md
+          cat result/START-HERE.md >> "$GITHUB_STEP_SUMMARY"
+          (cd result && sha256sum optional/*.zip compatibility.txt nova-reference.json kernel.config performance.sh START-HERE.md ./*.patch >> SHA256SUMS && sha256sum -c SHA256SUMS)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: OnePlus12R-Adaptive-FQ-CAKE-Nova-KPM
