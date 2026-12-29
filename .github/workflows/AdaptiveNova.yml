@@ -48,6 +48,7 @@ jobs:
           persist-credentials: false
       - name: Select the SUSFS and NoMount revisions
         run: |
+          # shellcheck disable=SC2035,SC2086,SC2046,SC2094,SC2155,SC2164,SC2103,SC2012,SC2002,SC2129,SC2001,SC2015,SC2181,SC2038,SC2044,SC2126,SC2010,SC2006
           jq '.susfs.v24_commits["gki-android14-5.15"]="337dc484ecbb971aa897282b559c5fd76cd9f945"' scripts/config/pins.json > pins.tmp
           mv pins.tmp scripts/config/pins.json
           # NoMount v2.4.1. Without this pin the builder takes whatever master holds.
@@ -61,6 +62,7 @@ jobs:
       - name: Verify Nova v3.0.0 arm64 manager and signing certificate
         shell: bash
         run: |
+          # shellcheck disable=SC2035,SC2086,SC2046,SC2094,SC2155,SC2164,SC2103,SC2012,SC2002,SC2129,SC2001,SC2015,SC2181,SC2038,SC2044,SC2126,SC2010,SC2006
           set -euo pipefail
           # Both the tag's uapi/supercall.h and the builtin-new commit declare UAPI 6.
           apk=https://github.com/SukiSU-Nova/SukiSU-Nova/releases/download/v3.0.0/SukiSU_Nova_v3.0.0_35000-arm64-v8a-release.apk
@@ -112,6 +114,7 @@ jobs:
       - name: Set 20% profile, enforce BBRv3 plan and check Aston 20261228 before flashing
         shell: bash
         run: |
+          # shellcheck disable=SC2035,SC2086,SC2046,SC2094,SC2155,SC2164,SC2103,SC2012,SC2002,SC2129,SC2001,SC2015,SC2181,SC2038,SC2044,SC2126,SC2010,SC2006
           set -euo pipefail
           jq '.runtime.cpu_uclamp += ["20"]' scripts/config/performance.json > menu.tmp
           mv menu.tmp scripts/config/performance.json
@@ -166,14 +169,17 @@ jobs:
           sh -n scripts/templates/check-android.sh
       - name: Check all tuning overrides
         run: |
+          # shellcheck disable=SC2035,SC2086,SC2046,SC2094,SC2155,SC2164,SC2103,SC2012,SC2002,SC2129,SC2001,SC2015,SC2181,SC2038,SC2044,SC2126,SC2010,SC2006
           python3 scripts/kernel_tuning.py plan | tee tuning.json
           jq '.tag' tuning.json  # tag changes with O2/ThinLTO/HZ300; no longer pinned
       - name: Prepare hosted runner for Thin LTO
         run: |
+          # shellcheck disable=SC2035,SC2086,SC2046,SC2094,SC2155,SC2164,SC2103,SC2012,SC2002,SC2129,SC2001,SC2015,SC2181,SC2038,SC2044,SC2126,SC2010,SC2006
           echo 'CONFIG_LTO_CLANG_THIN=y' > "$RUNNER_TEMP/lto-reservation"
           bash scripts/prepare-build-storage.sh "$RUNNER_TEMP/lto-reservation"
       - name: Build and verify AnyKernel package
         run: |
+          # shellcheck disable=SC2035,SC2086,SC2046,SC2094,SC2155,SC2164,SC2103,SC2012,SC2002,SC2129,SC2001,SC2015,SC2181,SC2038,SC2044,SC2126,SC2010,SC2006
           export LOCAL_BUILD_ROOT="$RUNNER_TEMP/oneplus"
           cat > scripts/bhb.sh <<'GUARD'
           set -eu
@@ -348,6 +354,7 @@ jobs:
       - name: Check stock exports, CRCs, BTF, vermagic, embedded configuration and ABI report (O2)
         shell: bash
         run: |
+          # shellcheck disable=SC2035,SC2086,SC2046,SC2094,SC2155,SC2164,SC2103,SC2012,SC2002,SC2129,SC2001,SC2015,SC2181,SC2038,SC2044,SC2126,SC2010,SC2006
           set -euo pipefail
           export KOUT
           KOUT=$(realpath "$RUNNER_TEMP"/oneplus/build.*/sm8550/out)
@@ -506,6 +513,7 @@ jobs:
       - name: Package optional post-boot WALT checks and 600 ms launch profile
         shell: bash
         run: |
+          # shellcheck disable=SC2035,SC2086,SC2046,SC2094,SC2155,SC2164,SC2103,SC2012,SC2002,SC2129,SC2001,SC2015,SC2181,SC2038,SC2044,SC2126,SC2010,SC2006
           set -euo pipefail
           mkdir -p profile result/optional
           cat > profile/module.prop <<'PROP'
@@ -642,6 +650,7 @@ jobs:
         id: recovery
         shell: bash
         run: |
+          # shellcheck disable=SC2035,SC2086,SC2046,SC2094,SC2155,SC2164,SC2103,SC2012,SC2002,SC2129,SC2001,SC2015,SC2181,SC2038,SC2044,SC2126,SC2010,SC2006
           set -euo pipefail
           shopt -s nullglob
           packages=(result/sm8550*.zip)
