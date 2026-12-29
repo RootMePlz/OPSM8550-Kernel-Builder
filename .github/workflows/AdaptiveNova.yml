@@ -61,7 +61,44 @@ jobs:
           curl -fsSL --retry 3 "$apk" -o "$RUNNER_TEMP/Nova.apk"
           echo "$sha  $RUNNER_TEMP/Nova.apk" | sha256sum -c -
           signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
-          "$signer" verify --print-certs "$RUNNER_TEMP/Nova.apk" | grep -Fx "Signer #1 certificate SHA-256 digest: $cert"
+          test -x "$signer" || { echo "::error::Android apksigner unavailable"; exit 1; }
+          "$signer" verify --verbose "$RUNNER_TEMP/Nova.apk"
+          # Compare the actual v2 signer certificate instead of matching localized CLI labels.
+          python3 - "$RUNNER_TEMP/Nova.apk" "$cert" <<'CERT'
+          import hashlib, struct, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as apk:
+              end = apk.start_dir
+          with open(sys.argv[1], 'rb') as fp:
+              fp.seek(end - 24)
+              size, magic = struct.unpack('<Q16s', fp.read(24))
+              if magic != b'APK Sig Block 42' or size < 24 or size > end - 8:
+                  raise SystemExit('Invalid APK signing block')
+              fp.seek(end - size)
+              pairs = fp.read(size - 24)
+          def field(data, fmt='<I'):
+              n, = struct.unpack_from(fmt, data)
+              start = struct.calcsize(fmt)
+              if n > len(data) - start:
+                  raise SystemExit('Truncated signing field')
+              return data[start:start+n], data[start+n:]
+          while pairs:
+              pair, pairs = field(pairs, '<Q')
+              if pair[:4] != struct.pack('<I', 0x7109871a):
+                  continue
+              signers, _ = field(pair[4:])
+              signer, more = field(signers)
+              signed, _ = field(signer)
+              _, rest = field(signed)
+              chain, _ = field(rest)
+              leaf, _ = field(chain)
+              actual = hashlib.sha256(leaf).hexdigest()
+              print('APK v2 signer SHA-256:', actual)
+              if more or actual != sys.argv[2]:
+                  raise SystemExit('Unexpected Nova signer')
+              break
+          else:
+              raise SystemExit('No APK v2 signer')
+          CERT
           jq -n --arg url "$apk" --arg sha "$sha" --arg cert "$cert" \
             '{version:"v3.0.0",abi:"arm64-v8a",uapi:6,apk:$url,sha256:$sha,certificate_sha256:$cert,kernel_commit:"5a3ec4145059ed2c4f22c70a16a28a616e104c33"}' > nova-reference.json
       - name: Set 20% profile, enforce BBRv3 plan and check Aston 20261228 before flashing
