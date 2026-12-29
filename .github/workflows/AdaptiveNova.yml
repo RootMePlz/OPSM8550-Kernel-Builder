@@ -31,12 +31,17 @@ jobs:
           repository: AzusaMyo/OPSM8550-Kernel-Builder
           ref: b975c266bdb4aa6dcc96e33bf519b6dc7fda58f4
           persist-credentials: false
-      - name: Select the Android 14 5.15 source revision
+      - name: Select the SUSFS and NoMount revisions
         run: |
           jq '.susfs.v24_commits["gki-android14-5.15"]="337dc484ecbb971aa897282b559c5fd76cd9f945"' scripts/config/pins.json > pins.tmp
           mv pins.tmp scripts/config/pins.json
-          sed -i "/CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS/s/require_config_enabled/require_config_disabled/" scripts/compile-kernel.sh
-          sed -i "/CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS/s/enable_config_values/disable_config_values/" scripts/lib/kernel-helpers.sh
+          # NoMount v2.4.1. Without this pin the builder takes whatever master holds.
+          sed -i 's/^    NOMOUNT_REF="$NOMOUNT_PIN_REF"$/&\n    NOMOUNT_COMMIT="76dd549067e6b17eab588fd16cb88984cbe1f517"/' scripts/lib/root-source.sh
+          grep -Fq 'NOMOUNT_COMMIT="76dd549067e6b17eab588fd16cb88984cbe1f517"' scripts/lib/root-source.sh
+          jq -e '.susfs.v24_commits["gki-android14-5.15"] == "337dc484ecbb971aa897282b559c5fd76cd9f945"' scripts/config/pins.json
+          # Report (without failing) when SUSFS has moved past the pinned commit.
+          latest=$(timeout 60 git ls-remote https://gitlab.com/simonpunk/susfs4ksu.git refs/heads/gki-android14-5.15 | cut -f1) || latest=
+          if [ "$latest" = 337dc484ecbb971aa897282b559c5fd76cd9f945 ]; then echo "::notice::SUSFS pin is the newest commit"; else echo "::warning::SUSFS branch head is ${latest:-unknown}, build uses 337dc484"; fi
       - name: Check all tuning overrides
         run: |
           python3 scripts/kernel_tuning.py plan | tee tuning.json
@@ -91,10 +96,46 @@ jobs:
           change('net/ipv4/tcp_ipv4.c', a, a + '\n\tnet->ipv4.sysctl_tcp_rfc1337 = 1;')
           change('kernel/bpf/core.c', 'int bpf_jit_harden   __read_mostly;', 'int bpf_jit_harden   __read_mostly = 1;')
           TUNE
-          scripts/config --file out/.config -d KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS -e NET_SCH_CAKE -e NET_SCH_FQ_CODEL -e NET_SCH_FQ -e NET_SCH_DEFAULT -d DEFAULT_PFIFO_FAST -e DEFAULT_FQ -e FUSE_BPF -e TCP_CONG_BBR3 -e RANDOMIZE_KSTACK_OFFSET_DEFAULT -d ZRAM_DEF_COMP_LZORLE -e ZRAM_DEF_COMP_LZ4
+          scripts/config --file out/.config -e NET_SCH_CAKE -e NET_SCH_FQ_CODEL -e NET_SCH_FQ -e NET_SCH_DEFAULT -d DEFAULT_PFIFO_FAST -e DEFAULT_FQ -e FUSE_BPF -e TCP_CONG_BBR3 -e RANDOMIZE_KSTACK_OFFSET_DEFAULT -d ZRAM_DEF_COMP_LZORLE -e ZRAM_DEF_COMP_LZ4
+          # Ptrace leak: stale ptrace_message exposes the zygote tracer's event data.
+          # Take only the files changed by upstream Linux 336d4b814bf0. The extra
+          # kernel/ptrace.c hunks make PTRACE_GETEVENTMSG always return 0.
+          kp=https://raw.githubusercontent.com/WildKernels/kernel_patches/7f5ba866e73342202c57ab5ad5f158dc293a504b
+          patchfile="$GITHUB_WORKSPACE/ptrace.patch"
+          curl -fsSL --retry 3 "$kp/gki_ptrace.patch" -o "$patchfile"
+          echo "1c56885c34355425c4b15d6b9986047a49b0e09af429dcca00d0c4c13e8d89b0  $patchfile" | sha256sum -c -
+          git apply --check --exclude=kernel/ptrace.c "$patchfile"
+          git apply --whitespace=nowarn --exclude=kernel/ptrace.c "$patchfile"
+          grep -Fq 'current->ptrace_message = message;' kernel/signal.c
+          grep -Fq 'current->ptrace_message = 0;' kernel/signal.c
+          # Unicode bypass: zero-width characters must not be ignored in path lookups.
+          patchfile="$GITHUB_WORKSPACE/unicode.patch"
+          curl -fsSL --retry 3 "$kp/common/unicode_bypass_fix_6.1-.patch" -o "$patchfile"
+          echo "3d1abd5e9666d15e415acb058ba260b007bc94f777539bbcb284e9cca41fccb9  $patchfile" | sha256sum -c -
+          # Existing emoji filenames need the f2fs linear lookup fallback.
+          grep -Fq f2fs_should_fallback_to_linear fs/f2fs/dir.c
+          git apply --check "$patchfile"
+          git apply --whitespace=nowarn "$patchfile"
+          grep -Fq "if (*LEAF_STR(leaf) == '\0') {" fs/unicode/utf8-norm.c
+          # Confirm the integrated SUSFS and NoMount revisions.
+          grep -Fq '#define SUSFS_VERSION "v2.4.0"' include/linux/susfs.h
+          test "$(git -C susfs rev-parse HEAD)" = 337dc484ecbb971aa897282b559c5fd76cd9f945
+          test "$(git -C NoMount rev-parse HEAD)" = 76dd549067e6b17eab588fd16cb88984cbe1f517
+          git -C susfs show -s --format='SUSFS %h %cI %s' HEAD
+          git -C NoMount show -s --format='NoMount %h %cI %s' HEAD
+          # All ten SUSFS features. Stop early if this SUSFS revision lacks one.
+          for feature in ENABLE_LOG PRIORITY_UID_FILTER SUS_MAP OPEN_REDIRECT HIDE_KSU_SUSFS_SYMBOLS SPOOF_CMDLINE_OR_BOOTCONFIG SPOOF_UNAME SUS_KSTAT SUS_MOUNT SUS_PATH; do
+            grep -Fq "CONFIG_KSU_SUSFS_$feature" fs/susfs.c || { echo "::error::SUSFS source has no $feature"; exit 1; }
+            scripts/config --file out/.config -e "KSU_SUSFS_$feature"
+          done
+          # Symbol hiding must leave the symbol that KPM resolves at boot.
+          if grep -Fq '"sukisu_' scripts/kallsyms.c; then
+            echo "::error::SUSFS symbol hiding would remove SukiSU KPM symbols"
+            exit 1
+          fi
           GUARD
           sed -i '/^make .* olddefconfig$/i bash "$SCRIPT_DIR/bhb.sh"' scripts/compile-kernel.sh
-          sed -i '/^make .* olddefconfig$/a require_config_enabled out/.config CONFIG_BPF_UNPRIV_DEFAULT_OFF\nrequire_config_enabled out/.config CONFIG_MITIGATE_SPECTRE_BRANCH_HISTORY' scripts/compile-kernel.sh
+          sed -i '/^make .* olddefconfig$/a require_config_enabled out/.config CONFIG_BPF_UNPRIV_DEFAULT_OFF\nrequire_config_enabled out/.config CONFIG_MITIGATE_SPECTRE_BRANCH_HISTORY\nfor feature in ENABLE_LOG PRIORITY_UID_FILTER SUS_MAP OPEN_REDIRECT HIDE_KSU_SUSFS_SYMBOLS SPOOF_CMDLINE_OR_BOOTCONFIG SPOOF_UNAME SUS_KSTAT SUS_MOUNT SUS_PATH; do require_config_enabled out/.config CONFIG_KSU_SUSFS_$feature; done\nrequire_config_enabled out/.config CONFIG_UNICODE' scripts/compile-kernel.sh
           grep -F 'bash "$SCRIPT_DIR/bhb.sh"' scripts/compile-kernel.sh
           bash scripts/build-local.sh --install-deps
           mkdir result
@@ -106,20 +147,19 @@ jobs:
           grep -Fx 'CONFIG_MITIGATE_SPECTRE_BRANCH_HISTORY=y' result/kernel.config
           grep -aFq 'denied unprivileged BPF_PROG_LOAD' result/Image-*
           grep -Fx 'CONFIG_DEFAULT_NET_SCH="fq"' result/kernel.config
-          for option in CFI_CLANG SHADOW_CALL_STACK LRU_GEN LRU_GEN_ENABLED SCHED_THERMAL_PRESSURE PSI CPU_IDLE_GOV_TEO CPU_IDLE_GOV_MENU DEVFREQ_GOV_SIMPLE_ONDEMAND SCSI_UFS_HPB NET_SCH_CAKE NET_SCH_FQ_CODEL NET_SCH_DEFAULT DEFAULT_FQ FUSE_FS FUSE_BPF TCP_CONG_BBR3 RANDOMIZE_KSTACK_OFFSET_DEFAULT ZRAM_DEF_COMP_LZ4 UCLAMP_TASK_GROUP SLAB_FREELIST_HARDENED HARDENED_USERCOPY INIT_ON_ALLOC_DEFAULT_ON NET_SCH_FQ; do
+          for option in CFI_CLANG SHADOW_CALL_STACK LRU_GEN LRU_GEN_ENABLED SCHED_THERMAL_PRESSURE PSI CPU_IDLE_GOV_TEO CPU_IDLE_GOV_MENU DEVFREQ_GOV_SIMPLE_ONDEMAND SCSI_UFS_HPB NET_SCH_CAKE NET_SCH_FQ_CODEL NET_SCH_DEFAULT DEFAULT_FQ FUSE_FS FUSE_BPF TCP_CONG_BBR3 RANDOMIZE_KSTACK_OFFSET_DEFAULT ZRAM_DEF_COMP_LZ4 UCLAMP_TASK_GROUP SLAB_FREELIST_HARDENED HARDENED_USERCOPY INIT_ON_ALLOC_DEFAULT_ON NET_SCH_FQ UNICODE KSU_SUSFS KSU_SUSFS_ENABLE_LOG KSU_SUSFS_PRIORITY_UID_FILTER KSU_SUSFS_SUS_MAP KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_PATH; do
             grep -Fx "CONFIG_${option}=y" result/kernel.config
           done
           grep -Fx '# CONFIG_CFI_PERMISSIVE is not set' result/kernel.config
           grep -Fx '# CONFIG_PSI_DEFAULT_DISABLED is not set' result/kernel.config
           grep -Fx 'CONFIG_KPM=y' result/kernel.config
-          grep -Fx '# CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS is not set' result/kernel.config
           grep -aFq bbr3 result/Image-*
-          cp "$LOCAL_BUILD_ROOT"/build.*/bbr3.patch result/
+          cp "$LOCAL_BUILD_ROOT"/build.*/bbr3.patch "$LOCAL_BUILD_ROOT"/build.*/ptrace.patch "$LOCAL_BUILD_ROOT"/build.*/unicode.patch result/
           cd result
           sha256sum -c SHA256SUMS
           unzip -t *.zip
           unzip -p *.zip performance.sh > performance.sh
-          unzip -p *.zip build-info.json | jq -e '.kpm_enabled == true and .susfs_version == "2.4.0" and .susfs_commit == "337dc484ecbb971aa897282b559c5fd76cd9f945" and .kernelsu_commit == "5a3ec4145059ed2c4f22c70a16a28a616e104c33" and (.nomount_version | length > 0)'
+          unzip -p *.zip build-info.json | jq -e '.kpm_enabled == true and .susfs_version == "2.4.0" and .susfs_commit == "337dc484ecbb971aa897282b559c5fd76cd9f945" and .kernelsu_commit == "5a3ec4145059ed2c4f22c70a16a28a616e104c33" and .nomount_commit == "76dd549067e6b17eab588fd16cb88984cbe1f517" and (.nomount_version | length > 0)'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: OnePlus12R-Adaptive-FQ-CAKE-Nova-KPM
