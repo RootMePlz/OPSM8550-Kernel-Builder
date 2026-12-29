@@ -21,7 +21,7 @@ jobs:
       INPUT_DEBUG_CHECKS: "Reduce"
       INPUT_IO_SCHEDULER: "mq-deadline"
       INPUT_KERNEL_BRANCH: "17.0"
-      INPUT_LTO: "Thin"
+      INPUT_LTO: "Full"
       INPUT_MGLRU: "Enable"
       INPUT_OPTIMIZATION: "O2"
       INPUT_PERFORMANCE_PROFILE: "Performance"
@@ -171,11 +171,11 @@ jobs:
         run: |
           # shellcheck disable=SC2035,SC2086,SC2046,SC2094,SC2155,SC2164,SC2103,SC2012,SC2002,SC2129,SC2001,SC2015,SC2181,SC2038,SC2044,SC2126,SC2010,SC2006
           python3 scripts/kernel_tuning.py plan | tee tuning.json
-          jq '.tag' tuning.json  # tag changes with O2/ThinLTO/HZ300; no longer pinned
-      - name: Prepare hosted runner for Thin LTO
+          jq '.tag' tuning.json  # tag changes with O2/HZ300; no longer pinned
+      - name: Prepare hosted runner for Full LTO
         run: |
           # shellcheck disable=SC2035,SC2086,SC2046,SC2094,SC2155,SC2164,SC2103,SC2012,SC2002,SC2129,SC2001,SC2015,SC2181,SC2038,SC2044,SC2126,SC2010,SC2006
-          echo 'CONFIG_LTO_CLANG_THIN=y' > "$RUNNER_TEMP/lto-reservation"
+          echo 'CONFIG_LTO_CLANG_FULL=y' > "$RUNNER_TEMP/lto-reservation"
           bash scripts/prepare-build-storage.sh "$RUNNER_TEMP/lto-reservation"
       - name: Build and verify AnyKernel package
         run: |
@@ -277,8 +277,8 @@ jobs:
             -d LOCALVERSION_AUTO --set-str LOCALVERSION "" \
             -d HZ_250 -e HZ_300 --set-val HZ 300 \
             -e CC_OPTIMIZE_FOR_PERFORMANCE -d CC_OPTIMIZE_FOR_SIZE -d CC_OPTIMIZE_FOR_PERFORMANCE_O3 \
-            -d LTO_CLANG_FULL -e LTO_CLANG_THIN \
-            -e ZRAM -e ZSMALLOC -e CRYPTO_LZ4 -e CRYPTO_ZSTD \
+            -e LTO_CLANG_FULL -d LTO_CLANG_THIN \
+            -e CRYPTO_LZ4 -e CRYPTO_ZSTD \
             -e KSU_ENABLE_FULL_UID_CHECKS \
             -e KSU_HOSTSREDIRECT
           if [ "$NET_EXTRAS" = true ]; then
@@ -328,16 +328,16 @@ jobs:
           grep -Fx 'CONFIG_MITIGATE_SPECTRE_BRANCH_HISTORY=y' result/kernel.config
           grep -aFq 'denied unprivileged BPF_PROG_LOAD' result/Image-*
           grep -Fx 'CONFIG_DEFAULT_NET_SCH="fq"' result/kernel.config
-          for option in CFI_CLANG SHADOW_CALL_STACK LRU_GEN LRU_GEN_ENABLED SCHED_THERMAL_PRESSURE PSI CPU_IDLE_GOV_TEO CPU_IDLE_GOV_MENU DEVFREQ_GOV_SIMPLE_ONDEMAND SCSI_UFS_HPB NET_SCH_CAKE NET_SCH_FQ_CODEL NET_SCH_DEFAULT DEFAULT_FQ FUSE_FS FUSE_BPF TCP_CONG_BBR3 RANDOMIZE_KSTACK_OFFSET_DEFAULT ZRAM_DEF_COMP_LZ4 UCLAMP_TASK_GROUP SLAB_FREELIST_HARDENED HARDENED_USERCOPY INIT_ON_ALLOC_DEFAULT_ON NET_SCH_FQ UNICODE KSU_SUSFS KSU_SUSFS_PRIORITY_UID_FILTER KSU_SUSFS_SUS_MAP KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_PATH KSU_NOPRINTK SECURITY_DMESG_RESTRICT HZ_300 LTO_CLANG_THIN; do
+          for option in CFI_CLANG SHADOW_CALL_STACK LRU_GEN LRU_GEN_ENABLED SCHED_THERMAL_PRESSURE PSI CPU_IDLE_GOV_TEO CPU_IDLE_GOV_MENU DEVFREQ_GOV_SIMPLE_ONDEMAND SCSI_UFS_HPB NET_SCH_CAKE NET_SCH_FQ_CODEL NET_SCH_DEFAULT DEFAULT_FQ FUSE_FS FUSE_BPF TCP_CONG_BBR3 RANDOMIZE_KSTACK_OFFSET_DEFAULT ZRAM_DEF_COMP_LZ4 UCLAMP_TASK_GROUP SLAB_FREELIST_HARDENED HARDENED_USERCOPY INIT_ON_ALLOC_DEFAULT_ON NET_SCH_FQ UNICODE KSU_SUSFS KSU_SUSFS_PRIORITY_UID_FILTER KSU_SUSFS_SUS_MAP KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_PATH KSU_NOPRINTK SECURITY_DMESG_RESTRICT HZ_300 LTO_CLANG_FULL; do
             grep -Fx "CONFIG_${option}=y" result/kernel.config
           done
           # --- Added: opts that must be OFF (hard checks) ---
-          for off in IKCONFIG_PROC KSU_SUSFS_ENABLE_LOG LOCALVERSION_AUTO LTO_CLANG_FULL HZ_250; do
+          for off in IKCONFIG_PROC KSU_SUSFS_ENABLE_LOG LOCALVERSION_AUTO LTO_CLANG_THIN HZ_250; do
             grep -Fx "# CONFIG_${off} is not set" result/kernel.config
           done
           grep -Fx 'CONFIG_LOCALVERSION=""' result/kernel.config
           # --- Added: requested opts, report-only (a dependency may keep one modular) ---
-          for opt in CC_OPTIMIZE_FOR_PERFORMANCE ZRAM ZSMALLOC CRYPTO_LZ4 CRYPTO_ZSTD KSU_ENABLE_FULL_UID_CHECKS KSU_HOSTSREDIRECT; do
+          for opt in CC_OPTIMIZE_FOR_PERFORMANCE CRYPTO_LZ4 CRYPTO_ZSTD KSU_ENABLE_FULL_UID_CHECKS KSU_HOSTSREDIRECT; do
             if grep -Fx "CONFIG_${opt}=y" result/kernel.config; then echo "ok: CONFIG_${opt}=y"; else echo "NOTE: CONFIG_${opt} is not =y (check dependency/symbol name)"; fi
           done
           grep -Fx '# CONFIG_CFI_PERMISSIVE is not set' result/kernel.config
