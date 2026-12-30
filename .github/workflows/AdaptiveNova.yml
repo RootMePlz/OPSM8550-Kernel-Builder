@@ -264,13 +264,13 @@ jobs:
           fi
           # Apply before olddefconfig and before the builder's package verification.
           scripts/config --file out/.config -d DEFAULT_BBR -e DEFAULT_BBR3 -e TCP_CONG_CUBIC -d MODULE_SIG_SHA1 -e MODULE_SIG_SHA256 -e CRYPTO_SHA1 -e CRYPTO_SHA256
-          # ---- Added: concealment, parity, compressors and KSU toggles ----
-          # bhb.sh runs immediately before 'make olddefconfig'. Keep IKCONFIG=y so the
-          # integrity audit can still read the embedded config from the Image; only the
-          # /proc/config.gz interface is removed.
+          # Android reads /proc/config.gz when querying kernel features.
+          # Keep both the embedded config and its procfs interface, as in run 4.
+          # An embedded config alone passed the run 10 audit without procfs access.
+          # Apply before olddefconfig and verify again in the packaged Image.
           scripts/config --file out/.config \
             -e IKCONFIG \
-            -d IKCONFIG_PROC \
+            -e IKCONFIG_PROC \
             -e KSU_NOPRINTK \
             -e SECURITY_DMESG_RESTRICT \
             -e KSU_SUSFS_ENABLE_LOG \
@@ -311,7 +311,7 @@ jobs:
           # shellcheck disable=SC2016
           sed -i '/^make .* olddefconfig$/i bash "$SCRIPT_DIR/bhb.sh"' scripts/compile-kernel.sh
           # shellcheck disable=SC2016
-          sed -i '/^make .* olddefconfig$/a require_config_enabled out/.config CONFIG_BPF_UNPRIV_DEFAULT_OFF\nrequire_config_enabled out/.config CONFIG_MITIGATE_SPECTRE_BRANCH_HISTORY\nfor feature in ENABLE_LOG PRIORITY_UID_FILTER SUS_MAP OPEN_REDIRECT HIDE_KSU_SUSFS_SYMBOLS SPOOF_CMDLINE_OR_BOOTCONFIG SPOOF_UNAME SUS_KSTAT SUS_MOUNT SUS_PATH; do require_config_enabled out/.config CONFIG_KSU_SUSFS_$feature; done\nrequire_config_enabled out/.config CONFIG_UNICODE\nrequire_config_enabled out/.config CONFIG_KSU_NOPRINTK\nrequire_config_enabled out/.config CONFIG_SECURITY_DMESG_RESTRICT\nrequire_config_enabled out/.config CONFIG_LOCALVERSION_AUTO' scripts/compile-kernel.sh
+          sed -i '/^make .* olddefconfig$/a require_config_enabled out/.config CONFIG_BPF_UNPRIV_DEFAULT_OFF\nrequire_config_enabled out/.config CONFIG_MITIGATE_SPECTRE_BRANCH_HISTORY\nfor feature in ENABLE_LOG PRIORITY_UID_FILTER SUS_MAP OPEN_REDIRECT HIDE_KSU_SUSFS_SYMBOLS SPOOF_CMDLINE_OR_BOOTCONFIG SPOOF_UNAME SUS_KSTAT SUS_MOUNT SUS_PATH; do require_config_enabled out/.config CONFIG_KSU_SUSFS_$feature; done\nrequire_config_enabled out/.config CONFIG_UNICODE\nrequire_config_enabled out/.config CONFIG_KSU_NOPRINTK\nrequire_config_enabled out/.config CONFIG_SECURITY_DMESG_RESTRICT\nrequire_config_enabled out/.config CONFIG_LOCALVERSION_AUTO\nrequire_config_enabled out/.config CONFIG_IKCONFIG\nrequire_config_enabled out/.config CONFIG_IKCONFIG_PROC' scripts/compile-kernel.sh
           # shellcheck disable=SC2016
           grep -F 'bash "$SCRIPT_DIR/bhb.sh"' scripts/compile-kernel.sh
           bash scripts/build-local.sh --install-deps
@@ -328,11 +328,11 @@ jobs:
           grep -Fx 'CONFIG_MITIGATE_SPECTRE_BRANCH_HISTORY=y' result/kernel.config
           grep -aFq 'denied unprivileged BPF_PROG_LOAD' result/Image-*
           grep -Fx 'CONFIG_DEFAULT_NET_SCH="fq"' result/kernel.config
-          for option in CFI_CLANG SHADOW_CALL_STACK LRU_GEN LRU_GEN_ENABLED SCHED_THERMAL_PRESSURE PSI CPU_IDLE_GOV_TEO CPU_IDLE_GOV_MENU DEVFREQ_GOV_SIMPLE_ONDEMAND SCSI_UFS_HPB NET_SCH_CAKE NET_SCH_FQ_CODEL NET_SCH_DEFAULT DEFAULT_FQ FUSE_FS FUSE_BPF TCP_CONG_BBR3 RANDOMIZE_KSTACK_OFFSET_DEFAULT ZRAM_DEF_COMP_LZ4 UCLAMP_TASK_GROUP SLAB_FREELIST_HARDENED HARDENED_USERCOPY INIT_ON_ALLOC_DEFAULT_ON NET_SCH_FQ UNICODE KSU_SUSFS KSU_SUSFS_ENABLE_LOG KSU_SUSFS_PRIORITY_UID_FILTER KSU_SUSFS_SUS_MAP KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_PATH KSU_NOPRINTK SECURITY_DMESG_RESTRICT HZ_300 LTO_CLANG_FULL LOCALVERSION_AUTO; do
+          for option in CFI_CLANG SHADOW_CALL_STACK LRU_GEN LRU_GEN_ENABLED SCHED_THERMAL_PRESSURE PSI CPU_IDLE_GOV_TEO CPU_IDLE_GOV_MENU DEVFREQ_GOV_SIMPLE_ONDEMAND SCSI_UFS_HPB NET_SCH_CAKE NET_SCH_FQ_CODEL NET_SCH_DEFAULT DEFAULT_FQ FUSE_FS FUSE_BPF TCP_CONG_BBR3 RANDOMIZE_KSTACK_OFFSET_DEFAULT ZRAM_DEF_COMP_LZ4 UCLAMP_TASK_GROUP SLAB_FREELIST_HARDENED HARDENED_USERCOPY INIT_ON_ALLOC_DEFAULT_ON NET_SCH_FQ UNICODE KSU_SUSFS KSU_SUSFS_ENABLE_LOG KSU_SUSFS_PRIORITY_UID_FILTER KSU_SUSFS_SUS_MAP KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_PATH KSU_NOPRINTK SECURITY_DMESG_RESTRICT IKCONFIG IKCONFIG_PROC HZ_300 LTO_CLANG_FULL LOCALVERSION_AUTO; do
             grep -Fx "CONFIG_${option}=y" result/kernel.config
           done
           # --- Added: opts that must be OFF (hard checks) ---
-          for off in IKCONFIG_PROC LTO_CLANG_THIN HZ_250; do
+          for off in LTO_CLANG_THIN HZ_250; do
             grep -Fx "# CONFIG_${off} is not set" result/kernel.config
           done
           grep -Fx 'CONFIG_LOCALVERSION=""' result/kernel.config
@@ -463,6 +463,12 @@ jobs:
           if gzip.decompress(d[start:d.index(b'IKCFG_ED',start)])!=cfg:
               raise SystemExit('Embedded kernel configuration mismatch')
           settings=dict(re.findall(r'^CONFIG_(\w+)=(.*)$',cfg.decode(),re.M))
+          for key in ('PROC_FS','IKCONFIG','IKCONFIG_PROC'):
+              if settings.get(key)!='y':
+                  raise SystemExit('Android requires CONFIG_'+key+'=y for /proc/config.gz')
+          if b'config.gz\0' not in d:
+              raise SystemExit('Packaged kernel is missing the config.gz entry name')
+          print('Android kernel config checks passed. On-device boot still needs verification.')
           desired=dict(DEFAULT_BBR3='y',DEFAULT_TCP_CONG='"bbr3"',MODULE_SIG_SHA256='y',MODULE_SIG_HASH='"sha256"')
           extras='IP_SET IP_SET_BITMAP_IP IP_SET_HASH_IP IP_SET_HASH_NET IP_SET_HASH_IPPORT IP_SET_LIST_SET NETFILTER_XT_SET IP6_NF_NAT'.split()
           if os.environ['NET_EXTRAS']=='true':
