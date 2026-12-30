@@ -314,6 +314,11 @@ jobs:
           sed -i '/^make .* olddefconfig$/a require_config_enabled out/.config CONFIG_BPF_UNPRIV_DEFAULT_OFF\nrequire_config_enabled out/.config CONFIG_MITIGATE_SPECTRE_BRANCH_HISTORY\nfor feature in ENABLE_LOG PRIORITY_UID_FILTER SUS_MAP OPEN_REDIRECT HIDE_KSU_SUSFS_SYMBOLS SPOOF_CMDLINE_OR_BOOTCONFIG SPOOF_UNAME SUS_KSTAT SUS_MOUNT SUS_PATH; do require_config_enabled out/.config CONFIG_KSU_SUSFS_$feature; done\nrequire_config_enabled out/.config CONFIG_UNICODE\nrequire_config_enabled out/.config CONFIG_KSU_NOPRINTK\nrequire_config_enabled out/.config CONFIG_SECURITY_DMESG_RESTRICT\nrequire_config_enabled out/.config CONFIG_LOCALVERSION_AUTO\nrequire_config_enabled out/.config CONFIG_IKCONFIG\nrequire_config_enabled out/.config CONFIG_IKCONFIG_PROC' scripts/compile-kernel.sh
           # shellcheck disable=SC2016
           grep -F 'bash "$SCRIPT_DIR/bhb.sh"' scripts/compile-kernel.sh
+          # Preserve the hosted runner flag so compile-kernel.sh applies its Full LTO
+          # memory limit to the compiler while keeping the Actions runner responsive.
+          sed -i 's/^unset GITHUB_ACTIONS RUNNER_ENVIRONMENT /unset GITHUB_ACTIONS /' scripts/build-local.sh
+          grep -q '^unset GITHUB_ACTIONS RESOLVED_SOURCE_FILE ' scripts/build-local.sh
+          bash -n scripts/build-local.sh
           bash scripts/build-local.sh --install-deps
           mkdir result
           cp "$LOCAL_BUILD_ROOT"/build.*/release-assets/* result/
