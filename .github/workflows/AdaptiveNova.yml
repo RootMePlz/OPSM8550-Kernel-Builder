@@ -5,7 +5,7 @@ name: OnePlus 12R crDroid 13.2 Adaptive Nova KPM - Aston 20261228
       net_extras:
         description: 'Include IPSet and IPv6 NAT (no automatic firewall or routing changes)'
         required: false
-        default: false
+        default: true
         type: boolean
 permissions:
   contents: read
@@ -245,6 +245,78 @@ jobs:
           git apply --check "$patchfile"
           git apply --whitespace=nowarn "$patchfile"
           grep -Fq "if (*LEAF_STR(leaf) == '\0') {" fs/unicode/utf8-norm.c
+          # Local CPU and I/O access policy. Never load a runtime patch.
+          python3 - <<'PRIVACY'
+          from pathlib import Path
+          import re
+          # Local static access control only. No upstream fgetpriority module or runtime hooks.
+          p = Path('init/Kconfig')
+          text = p.read_text()
+          assert 'config FGETPRIORITY' not in text
+          pos = text.index('config CC_VERSION_TEXT\n')
+          p.write_text(text[:pos] + """config FGETPRIORITY
+              bool "Aston local cross-app priority permission check"
+              depends on ANDROID && MULTIUSER
+              default n
+              help
+                Return EACCES for ordinary Android app UIDs attempting to read or
+                set CPU or I/O priority by another ordinary app UID. This is local
+                access control, independent of the third-party FGetPriority module.
+
+          """ + text[pos:])
+          header = Path('include/linux/aston_priority_access.h')
+          assert not header.exists()
+          header.write_text("""/* SPDX-License-Identifier: GPL-2.0-only */
+          #ifndef _LINUX_ASTON_PRIORITY_ACCESS_H
+          #define _LINUX_ASTON_PRIORITY_ACCESS_H
+          #include <linux/cred.h>
+          #include <linux/errno.h>
+          #include <linux/uidgid.h>
+
+          /* AOSP AID_USER_OFFSET, AID_APP_START and AID_APP_END. */
+          static inline bool aston_ordinary_app(kuid_t uid)
+          {
+              unsigned int app_id = __kuid_val(uid) % 100000U;
+
+              return app_id >= 10000U && app_id <= 19999U;
+          }
+
+          static inline bool aston_priority_denied(int who)
+          {
+              kuid_t caller, target;
+
+              if (!IS_ENABLED(CONFIG_FGETPRIORITY) || who <= 0)
+                  return false;
+              caller = current_uid();
+              if (!aston_ordinary_app(caller))
+                  return false;
+              target = make_kuid(current_user_ns(), who);
+              return uid_valid(target) && !uid_eq(caller, target) &&
+                     aston_ordinary_app(target);
+          }
+          #endif
+          """)
+          for file, calls, selector in [
+                  ('kernel/sys.c', ('setpriority', 'getpriority'), 'PRIO_USER'),
+                  ('block/ioprio.c', ('ioprio_set', 'ioprio_get'), 'IOPRIO_WHO_USER')]:
+              path = Path(file)
+              src = path.read_text()
+              anchor = '#include <linux/cred.h>\n'
+              assert src.count(anchor) == 1
+              src = src.replace(anchor, anchor + '#include <linux/aston_priority_access.h>\n')
+              for call in calls:
+                  start, = [m.start() for m in re.finditer(r'^SYSCALL_DEFINE[23]\(' + call + ',', src, re.M)]
+                  end = src.index('\n}', start)
+                  lock = src.index('\trcu_read_lock();', start, end)
+                  assert 'case ' + selector + ':' in src[lock:end]
+                  assert 'find_user(' not in src[start:lock]
+                  check = ('\tif (which == ' + selector + ' && aston_priority_denied(who))\n'
+                           '\t\treturn -EACCES;\n\n')
+                  src = src[:lock] + check + src[lock:]
+              assert src.count('aston_priority_denied(who)') == 2
+              path.write_text(src)
+          PRIVACY
+          scripts/config --file out/.config -e FGETPRIORITY
           # Confirm the integrated SUSFS and NoMount revisions.
           grep -Fq '#define SUSFS_VERSION "v2.4.0"' include/linux/susfs.h
           test "$(git -C susfs rev-parse HEAD)" = 337dc484ecbb971aa897282b559c5fd76cd9f945
@@ -314,6 +386,8 @@ jobs:
           sed -i '/^make .* olddefconfig$/a require_config_enabled out/.config CONFIG_BPF_UNPRIV_DEFAULT_OFF\nrequire_config_enabled out/.config CONFIG_MITIGATE_SPECTRE_BRANCH_HISTORY\nfor feature in ENABLE_LOG PRIORITY_UID_FILTER SUS_MAP OPEN_REDIRECT HIDE_KSU_SUSFS_SYMBOLS SPOOF_CMDLINE_OR_BOOTCONFIG SPOOF_UNAME SUS_KSTAT SUS_MOUNT SUS_PATH; do require_config_enabled out/.config CONFIG_KSU_SUSFS_$feature; done\nrequire_config_enabled out/.config CONFIG_UNICODE\nrequire_config_enabled out/.config CONFIG_KSU_NOPRINTK\nrequire_config_enabled out/.config CONFIG_SECURITY_DMESG_RESTRICT\nrequire_config_enabled out/.config CONFIG_LOCALVERSION_AUTO\nrequire_config_enabled out/.config CONFIG_IKCONFIG\nrequire_config_enabled out/.config CONFIG_IKCONFIG_PROC' scripts/compile-kernel.sh
           # shellcheck disable=SC2016
           grep -F 'bash "$SCRIPT_DIR/bhb.sh"' scripts/compile-kernel.sh
+          # Keep all other .config entries byte-for-byte identical to Run 12.
+          sed -i '/^make .* olddefconfig$/a require_config_enabled out/.config CONFIG_FGETPRIORITY\ngrep -Fvx "CONFIG_FGETPRIORITY=y" out/.config | sha256sum | grep -q "^43abf01e14ae5b524312977bf37ac2a6c83bfac1337915bf968b27a3616216e5"' scripts/compile-kernel.sh
           # Preserve the hosted runner flag so compile-kernel.sh applies its Full LTO
           # memory limit to the compiler while keeping the Actions runner responsive.
           sed -i 's/^unset GITHUB_ACTIONS RUNNER_ENVIRONMENT /unset GITHUB_ACTIONS /' scripts/build-local.sh
@@ -325,6 +399,8 @@ jobs:
           cp "$LOCAL_BUILD_ROOT"/build.*/plan.json result/
           cp "$LOCAL_BUILD_ROOT"/build.*/bhb.patch result/
           cp "$LOCAL_BUILD_ROOT"/build.*/sm8550/out/.config result/kernel.config
+          grep -Fx 'CONFIG_FGETPRIORITY=y' result/kernel.config
+          grep -Fvx 'CONFIG_FGETPRIORITY=y' result/kernel.config | sha256sum | grep -q '^43abf01e14ae5b524312977bf37ac2a6c83bfac1337915bf968b27a3616216e5'
           # Added: preserve module development artifacts (best-effort; absent files skipped).
           for art in Module.symvers System.map vmlinux.symvers modules.builtin modules.builtin.modinfo abi_symbollist abi_symbollist.report; do
             cp "$LOCAL_BUILD_ROOT"/build.*/sm8550/out/"$art" result/ 2>/dev/null || true
@@ -467,6 +543,10 @@ jobs:
           start=d.index(b'IKCFG_ST')+8
           if gzip.decompress(d[start:d.index(b'IKCFG_ED',start)])!=cfg:
               raise SystemExit('Embedded kernel configuration mismatch')
+          import hashlib
+          flag=b'CONFIG_FGETPRIORITY=y\n'
+          if cfg.splitlines(keepends=True).count(flag)!=1 or hashlib.sha256(cfg.replace(flag,b'')).hexdigest()!='43abf01e14ae5b524312977bf37ac2a6c83bfac1337915bf968b27a3616216e5':
+              raise SystemExit('Expected Run 12 plus only CONFIG_FGETPRIORITY=y')
           settings=dict(re.findall(r'^CONFIG_(\w+)=(.*)$',cfg.decode(),re.M))
           for key in ('PROC_FS','IKCONFIG','IKCONFIG_PROC'):
               if settings.get(key)!='y':
@@ -681,6 +761,7 @@ jobs:
                   raise SystemExit("Corrupt recovery ZIP")
           PY
           echo "file=$file" >> "$GITHUB_OUTPUT"
+          echo 'Run 12 plus CONFIG_FGETPRIORITY=y (local Android cross-app priority access check, EACCES, no standalone FGetPriority module).' >> "$GITHUB_STEP_SUMMARY"
           echo "### Recovery installer for Aston 20261228" >> "$GITHUB_STEP_SUMMARY"
           echo "Download **$file** individually. Do not flash the support bundle or Download all archive." >> "$GITHUB_STEP_SUMMARY"
           echo "SHA-256: $(sha256sum "$file" | cut -d ' ' -f 1)" >> "$GITHUB_STEP_SUMMARY"
