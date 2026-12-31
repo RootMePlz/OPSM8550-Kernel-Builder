@@ -259,9 +259,10 @@ jobs:
               depends on ANDROID && MULTIUSER
               default n
               help
-                Return EACCES for ordinary Android app UIDs attempting to read or
-                set CPU or I/O priority by another ordinary app UID. This is local
-                access control, independent of the third-party FGetPriority module.
+                Deny UID-based CPU or I/O priority access from regular and isolated
+                Android apps to other ordinary app UIDs. Return EACCES before any
+                task lookup. This is a local access check, independent of the
+                standalone FGetPriority module.
 
           """ + text[pos:])
           header = Path('include/linux/aston_priority_access.h')
@@ -274,25 +275,26 @@ jobs:
           #include <linux/uidgid.h>
 
           /* AOSP AID_USER_OFFSET, AID_APP_START and AID_APP_END. */
-          static inline bool aston_ordinary_app(kuid_t uid)
+          static inline bool aston_ordinary_app(unsigned int app_id)
           {
-              unsigned int app_id = __kuid_val(uid) % 100000U;
-
               return app_id >= 10000U && app_id <= 19999U;
           }
 
           static inline bool aston_priority_denied(int who)
           {
               kuid_t caller, target;
+              unsigned int caller_id;
 
               if (!IS_ENABLED(CONFIG_FGETPRIORITY) || who <= 0)
                   return false;
               caller = current_uid();
-              if (!aston_ordinary_app(caller))
+              caller_id = __kuid_val(caller) % 100000U;
+              /* App zygote and regular isolated UIDs occupy 90000 through 99999. */
+              if (!aston_ordinary_app(caller_id) && caller_id < 90000U)
                   return false;
               target = make_kuid(current_user_ns(), who);
               return uid_valid(target) && !uid_eq(caller, target) &&
-                     aston_ordinary_app(target);
+                     aston_ordinary_app(__kuid_val(target) % 100000U);
           }
           #endif
           """)
@@ -761,7 +763,7 @@ jobs:
                   raise SystemExit("Corrupt recovery ZIP")
           PY
           echo "file=$file" >> "$GITHUB_OUTPUT"
-          echo 'Run 12 plus CONFIG_FGETPRIORITY=y (local Android cross-app priority access check, EACCES, no standalone FGetPriority module).' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Run 12 plus CONFIG_FGETPRIORITY=y (regular and isolated Android app callers, local priority access check, EACCES, no standalone FGetPriority module).' >> "$GITHUB_STEP_SUMMARY"
           echo "### Recovery installer for Aston 20261228" >> "$GITHUB_STEP_SUMMARY"
           echo "Download **$file** individually. Do not flash the support bundle or Download all archive." >> "$GITHUB_STEP_SUMMARY"
           echo "SHA-256: $(sha256sum "$file" | cut -d ' ' -f 1)" >> "$GITHUB_STEP_SUMMARY"
