@@ -1,4 +1,5 @@
 name: OnePlus 12R crDroid 13.2 Adaptive Nova KPM - Aston 20261228
+run-name: Aston 20261228 test candidate from Run 15 - TTL, NTSync, ADIOS, BBG
 'on':
   workflow_dispatch:
     inputs:
@@ -181,6 +182,51 @@ jobs:
         run: |
           # shellcheck disable=SC2035,SC2086,SC2046,SC2094,SC2155,SC2164,SC2103,SC2012,SC2002,SC2129,SC2001,SC2015,SC2181,SC2038,SC2044,SC2126,SC2010,SC2006
           export LOCAL_BUILD_ROOT="$RUNNER_TEMP/oneplus"
+          cat > scripts/check-aston.py <<'VERIFYPROFILE'
+          """Reject setting drift against the exact Run 15 config, including disabled options."""
+          import sys, hashlib, re
+          from pathlib import Path
+
+          def normalized(data):
+              opts={}
+              for line in data.splitlines():
+                  m=re.fullmatch(r'CONFIG_(\w+)=(.*)', line)
+                  if m:
+                      key,value=m.groups()
+                  elif (m:=re.fullmatch(r'# CONFIG_(\w+) is not set', line)):
+                      key,value=m[1],None
+                  elif line.startswith(('CONFIG_', '# CONFIG_')):
+                      sys.exit('Malformed setting '+line)
+                  else:
+                      continue
+                  if key in opts:
+                      sys.exit('Duplicate CONFIG_'+key)
+                  opts[key]=value
+              return opts
+
+          def fingerprint(opts):
+              return hashlib.sha256(''.join(f"{key}={val!r}\n" for key,val in sorted(opts.items())).encode()).hexdigest()
+
+          if __name__=='__main__':
+              data=Path(sys.argv[1]).read_text()
+              opts=normalized(data)
+              before='"landlock,lockdown,yama,loadpin,safesetid,integrity,selinux,smack,tomoyo,apparmor,bpf"'
+              changes=dict.fromkeys('IP_NF_TARGET_TTL IP6_NF_TARGET_HL IP6_NF_MATCH_HL NETFILTER_XT_TARGET_HL'.split(), 'y')
+              new=dict.fromkeys(['BBG','NTSYNC','MQ_IOSCHED_ADIOS'],'y')
+              new.update(dict.fromkeys(['BBG_BLOCK_BOOT','BBG_BLOCK_RECOVERY','MQ_IOSCHED_DEFAULT_ADIOS']))
+              for k,v in {**changes,**new,'LSM':before.replace('selinux,','selinux,baseband_guard,')}.items():
+                  if k not in opts or opts[k]!=v:
+                      sys.exit(f"Unexpected or missing CONFIG_{k}, got {opts.get(k,'absent')!r}, wanted {v!r}")
+                  print(k, repr(v))
+              for k in changes:
+                  opts[k]=None
+              for k in new:
+                  del opts[k]
+              opts['LSM']=before
+              if fingerprint(opts)!='78be2c4eb8c8d6726026ef9430ebdc998b95b5e8107c25b0b7dc491743d1634a':
+                  sys.exit('Unapproved configuration change from Run 15')
+              print('Verified against all',len(opts),'Run 15 settings. SHA256 of the new configuration',hashlib.sha256(data.encode()).hexdigest())
+          VERIFYPROFILE
           cat > scripts/bhb.sh <<'GUARD'
           set -eu
           file=kernel/bpf/syscall.c
@@ -319,6 +365,85 @@ jobs:
               path.write_text(src)
           PRIVACY
           scripts/config --file out/.config -e FGETPRIORITY
+          # Pin every additional source, download to temporary storage and verify before use.
+          test "$NET_EXTRAS" = true || { echo 'Run 15 requires IPSet and IPv6 NAT.'; exit 1; }
+          extras=$(mktemp -d)
+          trap 'rm -rf -- "$extras"' EXIT
+          wild=https://raw.githubusercontent.com/WildKernels/kernel_patches/340becc1f323aa8446670c82ccb4a9fc1091ba22/common
+          fetch_verified() {
+              curl --proto '=https' --proto-redir '=https' --retry 4 -fsSL --max-time 120 "$1" -o "$extras/$2"
+              echo "$3  $extras/$2" | sha256sum -c -
+          }
+          fetch_verified "$wild/adios/adios_ioscheduler_5.15.patch" adios 2063e6545e23849f590615ffbdb633fdab576c13ebcba8d34475f683193bf34d
+          fetch_verified "$wild/ntsync/ntsync_compat_android13-5.15.patch" compat 07ecf8dd273d21f0fc716064e823b1c87bfbe16ccc87455ec1bd79014c0ee2c4
+          fetch_verified "$wild/ntsync/ntsync_base.patch" ntsync 3f43fff167ecbfdd4ef01321db41e042e33db01b2c645c7d8e01bb4abf1ccdd3
+          fetch_verified https://codeload.github.com/vc-teahouse/Baseband-guard/tar.gz/48d9fdea643bcb41d204541400e9d8656b97a54f bbg 7345d95042796c1ad6c5f3c26f5f87d607b87184d284b4207675f8c9130b7383
+          # No evidence for a default switch on Aston. Leave the existing queue selection intact.
+          git apply --whitespace=nowarn --exclude=block/elevator.c "$extras/adios"
+          echo 'e7cc292b6bf2f29d61d6cf0c67f5cff95f414cb214a2be18bc84df55d0ffa0a2  block/adios.c' | sha256sum -c -
+          git apply --whitespace=nowarn "$extras/compat"
+          git apply --whitespace=nowarn "$extras/ntsync"
+          # Leave device permissions to Android. No delayed worker or GPU label override.
+          python3 - <<'NORMAL_NTSYNC'
+          from pathlib import Path
+          import hashlib
+          p=Path('drivers/misc/ntsync.c')
+          s=p.read_text()
+          s=s[:s.index('#include <linux/delay.h>')] + '\n' + s[s.index('#define NTSYNC_NAME'):]
+          s=s.replace('static struct delayed_work ntsync_perm_work;\n\n','')
+          s=s[:s.index('static void ntsync_fix_perms_worker')] + s[s.index('static const struct file_operations ntsync_fops = {'):]
+          s=s[:s.index('\t.mode\t\t= 0666,')] + '};\nmodule_misc_device(ntsync_misc);\n\n' + s[s.index('MODULE_AUTHOR('):]
+          assert not any(k in s for k in ['0666','xattr','perm_work','KERNEL_VERSION','gpu_device','inode->i_mode'])
+          assert s.count('module_misc_device(')==1
+          s=s.replace('#include <linux/anon_inodes.h>', '#include <linux/anon_inodes.h>\n#include <linux/uaccess.h>')
+          h=Path('include/uapi/linux/ntsync.h')
+          h.write_text(h.read_text().replace('#include <linux/types.h>', '#include <linux/types.h>\n#include <linux/ioctl.h>'))
+          p.write_text(s)
+          print(hashlib.sha256(p.read_bytes()).hexdigest())
+          NORMAL_NTSYNC
+          echo '7f1002cefee8d448f7f6506e916b1735940f7b9f4321bbfe41d37b57e2722368  drivers/misc/ntsync.c' | sha256sum -c -
+          # Integrate BBG via the kernel's standard LSM API with its own credential blob.
+          grep -Fq '#define DEFINE_LSM(lsm)' include/linux/lsm_hooks.h
+          mkdir security/baseband-guard
+          tar -xzf "$extras/bbg" --strip-components=1 -C security/baseband-guard
+          printf '\nobj-$(CONFIG_BBG) += baseband-guard/\n' >> security/Makefile
+          printf '\nsource "security/baseband-guard/Kconfig"\n' >> security/Kconfig
+          python3 - <<'FIX_BBG'
+          from pathlib import Path
+          p=Path('security/baseband-guard/Makefile')
+          s=p.read_text()
+          # Avoid build-time git/network discovery inside the parent kernel tree.
+          s=s[:s.index('GIT_BIN :=')] + 'REPO_LINK := https://github.com/vc-teahouse/Baseband-guard\nCOMMIT_SHA := 48d9fdea-aston\n' + s[s.index('ifeq ($(shell grep -q "file_ioctl_compat"'):]
+          p.write_text(s)
+          p=p.with_name('kernel_compat.h')
+          s=p.read_text()
+          guard='    if (IS_ERR(bdev))\n        return false;'
+          assert s.count(guard)==2
+          p.write_text(s.replace(guard,guard.replace('IS_ERR(', 'IS_ERR_OR_NULL(')))
+          p=p.with_name('baseband_guard.c')
+          s=p.read_text()
+          assert s.count('kmalloc(CMD_BUFLEN,')==1
+          s=s.replace('kmalloc(CMD_BUFLEN,','kzalloc(CMD_BUFLEN,')
+          # Revalidate partition names on each protected operation instead of caching
+          # potentially stale device numbers in an unsynchronized hash table.
+          s=s[:s.index('struct device_hash_node {')]+s[s.index('static bool is_zram_device'):]
+          old='allow_has(inode->i_rdev) || reverse_allow_match_and_cache(inode->i_rdev)'
+          assert s.count(old)==3
+          s=s.replace(old, 'bbg_allow_device(inode->i_rdev)')
+          s=s[:s.index('static bool reverse_allow_match_and_cache')] + """static bool bbg_allow_device(dev_t dev)
+          {
+              return dev && (is_zram_device(dev) || is_allowed_partition_dev_resolve(dev));
+          }
+
+          """ + s[s.index('static const char *bbg_file_path'):]
+          p.write_text(s)
+          FIX_BBG
+          scripts/config --file out/.config \
+            -e IP_NF_TARGET_TTL -e IP_NF_MATCH_TTL -e IP6_NF_TARGET_HL -e IP6_NF_MATCH_HL \
+            -e NETFILTER_XT_TARGET_HL -e NETFILTER_XT_MATCH_HL \
+            -e NTSYNC -e MQ_IOSCHED_ADIOS -d MQ_IOSCHED_DEFAULT_ADIOS \
+            -e BBG -d BBG_BLOCK_BOOT -d BBG_BLOCK_RECOVERY \
+            --set-str LSM 'landlock,lockdown,yama,loadpin,safesetid,integrity,selinux,baseband_guard,smack,tomoyo,apparmor,bpf'
           # Confirm the integrated SUSFS and NoMount revisions.
           grep -Fq '#define SUSFS_VERSION "v2.4.0"' include/linux/susfs.h
           test "$(git -C susfs rev-parse HEAD)" = 337dc484ecbb971aa897282b559c5fd76cd9f945
@@ -388,8 +513,11 @@ jobs:
           sed -i '/^make .* olddefconfig$/a require_config_enabled out/.config CONFIG_BPF_UNPRIV_DEFAULT_OFF\nrequire_config_enabled out/.config CONFIG_MITIGATE_SPECTRE_BRANCH_HISTORY\nfor feature in ENABLE_LOG PRIORITY_UID_FILTER SUS_MAP OPEN_REDIRECT HIDE_KSU_SUSFS_SYMBOLS SPOOF_CMDLINE_OR_BOOTCONFIG SPOOF_UNAME SUS_KSTAT SUS_MOUNT SUS_PATH; do require_config_enabled out/.config CONFIG_KSU_SUSFS_$feature; done\nrequire_config_enabled out/.config CONFIG_UNICODE\nrequire_config_enabled out/.config CONFIG_KSU_NOPRINTK\nrequire_config_enabled out/.config CONFIG_SECURITY_DMESG_RESTRICT\nrequire_config_enabled out/.config CONFIG_LOCALVERSION_AUTO\nrequire_config_enabled out/.config CONFIG_IKCONFIG\nrequire_config_enabled out/.config CONFIG_IKCONFIG_PROC' scripts/compile-kernel.sh
           # shellcheck disable=SC2016
           grep -F 'bash "$SCRIPT_DIR/bhb.sh"' scripts/compile-kernel.sh
-          # Keep all other .config entries byte-for-byte identical to Run 12.
-          sed -i '/^make .* olddefconfig$/a require_config_enabled out/.config CONFIG_FGETPRIORITY\ngrep -Fvx "CONFIG_FGETPRIORITY=y" out/.config | sha256sum | grep -q "^43abf01e14ae5b524312977bf37ac2a6c83bfac1337915bf968b27a3616216e5"' scripts/compile-kernel.sh
+          # Compare all settings with Run 15 after reversing only this candidate's prescribed delta.
+          sed -i '/^make .* olddefconfig$/a python3 "$SCRIPT_DIR/check-aston.py" out/.config' scripts/compile-kernel.sh
+          grep -Fq 'python3 "$SCRIPT_DIR/check-aston.py" out/.config' scripts/compile-kernel.sh
+          bash -n scripts/bhb.sh
+          bash -n scripts/compile-kernel.sh
           # Preserve the hosted runner flag so compile-kernel.sh applies its Full LTO
           # memory limit to the compiler while keeping the Actions runner responsive.
           sed -i 's/^unset GITHUB_ACTIONS RUNNER_ENVIRONMENT /unset GITHUB_ACTIONS /' scripts/build-local.sh
@@ -402,7 +530,13 @@ jobs:
           cp "$LOCAL_BUILD_ROOT"/build.*/bhb.patch result/
           cp "$LOCAL_BUILD_ROOT"/build.*/sm8550/out/.config result/kernel.config
           grep -Fx 'CONFIG_FGETPRIORITY=y' result/kernel.config
-          grep -Fvx 'CONFIG_FGETPRIORITY=y' result/kernel.config | sha256sum | grep -q '^43abf01e14ae5b524312977bf37ac2a6c83bfac1337915bf968b27a3616216e5'
+          python3 scripts/check-aston.py result/kernel.config
+          cp scripts/check-aston.py result/
+          KOUT=$(realpath "$LOCAL_BUILD_ROOT"/build.*/sm8550/out)
+          for object in drivers/misc/ntsync.o block/adios.o security/baseband-guard/baseband_guard.o security/baseband-guard/tracing/tracing.o security/baseband-guard/blkdev_helper.o net/netfilter/xt_HL.o net/netfilter/xt_hl.o; do
+            test -s "$KOUT/$object" || { echo "Missing object $object"; exit 1; }
+            echo "Built $object"
+          done
           # Added: preserve module development artifacts (best-effort; absent files skipped).
           for art in Module.symvers System.map vmlinux.symvers modules.builtin modules.builtin.modinfo abi_symbollist abi_symbollist.report; do
             cp "$LOCAL_BUILD_ROOT"/build.*/sm8550/out/"$art" result/ 2>/dev/null || true
@@ -546,9 +680,8 @@ jobs:
           if gzip.decompress(d[start:d.index(b'IKCFG_ED',start)])!=cfg:
               raise SystemExit('Embedded kernel configuration mismatch')
           import hashlib
-          flag=b'CONFIG_FGETPRIORITY=y\n'
-          if cfg.splitlines(keepends=True).count(flag)!=1 or hashlib.sha256(cfg.replace(flag,b'')).hexdigest()!='43abf01e14ae5b524312977bf37ac2a6c83bfac1337915bf968b27a3616216e5':
-              raise SystemExit('Expected Run 12 plus only CONFIG_FGETPRIORITY=y')
+          if b'CONFIG_FGETPRIORITY=y\n' not in cfg:
+              raise SystemExit('The Run 15 priority access check must remain enabled')
           settings=dict(re.findall(r'^CONFIG_(\w+)=(.*)$',cfg.decode(),re.M))
           for key in ('PROC_FS','IKCONFIG','IKCONFIG_PROC'):
               if settings.get(key)!='y':
@@ -563,13 +696,7 @@ jobs:
           for key,value in desired.items():
               if settings.pop(key,None)!=value:
                   raise SystemExit('Unexpected '+key+', wanted '+value)
-          # Compare the remaining assignments with the supplied run, excluding pahole's numeric version.
-          settings.pop('PAHOLE_VERSION',None)
-          newdigest=digest(settings)
-          if newdigest!='4aae10627e31001ff8a1dff95ab5d006fcd8cfbe0f4016442f641de5d2f0d2da':
-              print('ABI/config report: .config digest is now',newdigest,'(differs from the old frozen reference - expected after these edits).')
-          else:
-              print('ABI/config report: .config digest unchanged from the frozen reference.')
+          print('Embedded configuration matches the validated Run 15 derivative')
           print('IPSet / IPv6 NAT:',os.environ['NET_EXTRAS'])
           for obj in ('init/main','kernel/sched/core','net/ipv4/tcp','net/ipv4/tcp_cong','net/ipv4/tcp_bbr3','mm/page_alloc'):
               p=Path(obj)
@@ -584,23 +711,23 @@ jobs:
                   print(obj,opts,'effective -O2')
           structs,symbols=layouts(d),exports(d)
           base={k:v for k,v in symbols.items() if not k.startswith('ip_set_')}
-          # Automated ABI compatibility report (informational; intentional config edits
-          # can shift CRCs/layouts, so this no longer gates the build). Saved to
-          # compatibility.txt via the tee on the python invocation.
+          # Require the complete export and CRC set from the Run 15 Image, including IPSet.
+          if len(symbols)!=15518 or digest(symbols)!='86098728d4e36be12e4d6c614a6cc3a8e38a5d741c9059c0e5a32512cb5b4d38':
+              raise SystemExit('Run 15 exported symbols or CRCs changed')
           print('== ABI compatibility report ==')
           print('watched BTF-layout digest:',digest(structs),'ref',EXPECTED[0])
           print('export-name digest:',digest(sorted(base)),'ref',EXPECTED[1])
           print('export+CRC digest:',digest(base),'ref',EXPECTED[2])
           if digest(structs)!=EXPECTED[0]:
-              print('WARNING: a watched struct layout changed vs reference - TEST vendor module loading on device.')
+              raise SystemExit('Watched structure layout changed from Run 15')
           if digest(sorted(base))!=EXPECTED[1] or digest(base)!=EXPECTED[2]:
-              print('WARNING: an exported symbol name or CRC changed vs reference (KMI delta) - TEST module loading.')
+              raise SystemExit('Baseline export or CRC changed')
           print('exported symbols:',len(symbols),'(ipset-excluded:',len(base),')')
           for name in 'tcp_plb_check_rehash tcp_get_plb_ctx tcp_plb_update_state tcp_plb_update_state_upon_rto sukisu_super_find_struct sukisu_super_container_of sukisu_compact_find_symbol sukisu_super_access'.split():
               base.pop(name,None)
           print('stock-export count after removing known additions:',len(base),'(reference 15484)')
           if len(base)!=15484 or digest(base)!='2d19e84c32dfeaa25453421da0d1d15c0b8db1c8d2f6c471a4b676a9626619f0':
-              print('NOTE: stock export set/CRC differs from reference - expected if a toggle added/removed exports. Review before daily use.')
+              raise SystemExit('Stock export or CRC mismatch')
           print('Existing BBR3 differences vs stock: tcp_sock, tcp_skb_cb and rate_sample. Test on device.')
           AUDIT
       - name: Package optional post-boot WALT checks and 600 ms launch profile
@@ -705,6 +832,11 @@ jobs:
           ROM file `crDroidAndroid-17.0-20261228-aston-v13.2.zip`
           SHA-256 `5d378bdc0e1a077234cd51b70d5fd944e238b245d7e2a7c27f07cf5d4ee25964`
 
+          Test build relative to Run 15. Compare with a known working backup before use.
+          Baseband Guard can restrict writes from root processes, including inactive-slot operations.
+          ADIOS is compiled in. Existing storage defaults stay in effect. Android controls access
+          to NTSync. No automatic packet modification, USB mode or charging current changes.
+          Compilation cannot confirm boot, app compatibility, or Play certification.
           Download the standalone Aston kernel ZIP for recovery. Keep a matching stock boot image.
           The support archive contains a copy of that installer (sm8550 ZIP). It checks the installed build and
           active vendor_boot before writing boot. Stop on a mismatch. Do not bypass these checks.
@@ -763,7 +895,7 @@ jobs:
                   raise SystemExit("Corrupt recovery ZIP")
           PY
           echo "file=$file" >> "$GITHUB_OUTPUT"
-          echo 'Run 12 plus CONFIG_FGETPRIORITY=y (regular and isolated Android app callers, local priority access check, EACCES, no standalone FGetPriority module).' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Run 15 test candidate. Includes IPv4 TTL and IPv6 hop-limit support without automatic rules, policy-managed NTSync, ADIOS with unchanged scheduler defaults, and Baseband Guard. Device testing required.' >> "$GITHUB_STEP_SUMMARY"
           echo "### Recovery installer for Aston 20261228" >> "$GITHUB_STEP_SUMMARY"
           echo "Download **$file** individually. Do not flash the support bundle or Download all archive." >> "$GITHUB_STEP_SUMMARY"
           echo "SHA-256: $(sha256sum "$file" | cut -d ' ' -f 1)" >> "$GITHUB_STEP_SUMMARY"
