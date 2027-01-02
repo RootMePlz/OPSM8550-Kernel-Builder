@@ -1,9 +1,6 @@
 name: Aston performance candidate
 run-name: Aston GPU and memory candidate for December 28
 'on':
-  push:
-    branches: ['aston-run18-gpu-memory']
-    paths: ['.github/workflows/AdaptiveNova.yml']
   workflow_dispatch:
     inputs:
       net_extras:
@@ -21,7 +18,7 @@ jobs:
       INPUT_BUILD_PROFILE: "SM8550 | OnePlus 11 / 12R | crDroid"
       INPUT_CLANG_CHOICE: "clang-r584948 (Android 17 / crDroid 13 era)"
       INPUT_CPU_UCLAMP: "20"
-      NET_EXTRAS: ${{ (github.event_name == 'push' || inputs.net_extras) && 'true' || 'false' }}
+      NET_EXTRAS: ${{ inputs.net_extras && 'true' || 'false' }}
       INPUT_DEBUG_CHECKS: "Reduce"
       INPUT_IO_SCHEDULER: "adios"
       INPUT_KERNEL_BRANCH: "17.0"
@@ -288,341 +285,9 @@ jobs:
           # shellcheck disable=SC2035,SC2086,SC2046,SC2094,SC2155,SC2164,SC2103,SC2012,SC2002,SC2129,SC2001,SC2015,SC2181,SC2038,SC2044,SC2126,SC2010,SC2006
           echo 'CONFIG_LTO_CLANG_FULL=y' > "$RUNNER_TEMP/lto-reservation"
           bash scripts/prepare-build-storage.sh "$RUNNER_TEMP/lto-reservation"
-      - name: Build and verify AnyKernel package
+      - name: Verify and unpack the performance sources
+        shell: bash
         run: |
-          # shellcheck disable=SC2035,SC2086,SC2046,SC2094,SC2155,SC2164,SC2103,SC2012,SC2002,SC2129,SC2001,SC2015,SC2181,SC2038,SC2044,SC2126,SC2010,SC2006
-          export LOCAL_BUILD_ROOT="$RUNNER_TEMP/oneplus"
-          cat > scripts/check-aston.py <<'VERIFYPROFILE'
-          """Run 16's entire embedded configuration, allowing only the ADIOS default switch."""
-          import sys,hashlib
-          from pathlib import Path
-          data=Path(sys.argv[1]).read_bytes()
-          on=b'CONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y\n'
-          off=b'# CONFIG_MQ_IOSCHED_DEFAULT_ADIOS is not set\n'
-          if data.count(on)!=1 or off in data:
-              sys.exit("ADIOS was not selected as default")
-          if hashlib.sha256(data.replace(on,off)).hexdigest()!='e9e77adf97059c36a25bfbef2af713481f6ae9000fc364f3841962aad6b830e1':
-              sys.exit("Unexpected configuration difference from the Run 16 Image")
-          print("Matched the full Run 16 configuration except the ADIOS default. SHA256",hashlib.sha256(data).hexdigest())
-          VERIFYPROFILE
-          cat > scripts/bhb.sh <<'GUARD'
-          set -eu
-          file=kernel/bpf/syscall.c
-          echo "c08348bf70524e104ef5ba6df963a4ef14eab14ea2f87c39c9c59d3ecf2059cc  $file" | sha256sum -c -
-          python3 - <<'PYGUARD'
-          from pathlib import Path
-          p = Path('kernel/bpf/syscall.c')
-          s = p.read_text()
-          anchor = 'if (CHECK_ATTR(BPF_PROG_LOAD))'
-          assert s.count(anchor) == 1
-          guard = """/* Keep Android BPF map access separate from loading new programs. */
-          \tif (!bpf_capable()) {
-          \t\tpr_info_once("BPF: denied unprivileged BPF_PROG_LOAD (BHB hardening)\\n");
-          \t\treturn -EPERM;
-          \t}
-
-          \t"""
-          p.write_text(s.replace(anchor, guard + anchor))
-          PYGUARD
-          scripts/config --file out/.config -e BPF_UNPRIV_DEFAULT_OFF -e MITIGATE_SPECTRE_BRANCH_HISTORY
-          git diff -- "$file" > "$GITHUB_WORKSPACE/bhb.patch"
-          # Android 5.15 LTS BBRv3 backport, pinned by source and content.
-          patchfile="$GITHUB_WORKSPACE/bbr3.patch"
-          curl -fsSL --retry 3 https://raw.githubusercontent.com/WildKernels/kernel_patches/7f5ba866e73342202c57ab5ad5f158dc293a504b/common/bbrv3/0001-net-tcp-backport-BBRv3-to-android13-5.15-lts.patch -o "$patchfile"
-          echo "436c4e5a6e9cdc137e9e7440f1ef3a12d8b96f8dea58720f8c2ef861230dbdff  $patchfile" | sha256sum -c -
-          git apply --check "$patchfile"
-          git apply --whitespace=nowarn "$patchfile"
-          python3 - <<'TUNE'
-          from pathlib import Path
-          def change(filename, old, new):
-              p = Path(filename)
-              s = p.read_text()
-              assert s.count(old) == 1, filename
-              p.write_text(s.replace(old, new))
-          # The port allocates congestion state separately. Handle allocation failure.
-          p = 'net/ipv4/tcp_bbr3.c'
-          a = 'static void bbr3_cwnd_event(struct sock *sk, enum tcp_ca_event event)\n{\n\tstruct tcp_sock *tp = tcp_sk(sk);\n\tstruct bbr3 *bbr = bbr3_get_priv(sk);'
-          change(p, a, a + '\n\n\tif (unlikely(!bbr || !bbr->initialized))\n\t\treturn;')
-          change(p, 'bbr = kmalloc(sizeof(struct bbr3), GFP_ATOMIC);', '*bbr3_ptr = NULL;\n\tbbr = kmalloc(sizeof(struct bbr3), GFP_ATOMIC);')
-          a = 'net->ipv4.sysctl_tcp_invalid_ratelimit = HZ/2;'
-          change('net/ipv4/tcp_ipv4.c', a, a + '\n\tnet->ipv4.sysctl_tcp_rfc1337 = 1;')
-          change('kernel/bpf/core.c', 'int bpf_jit_harden   __read_mostly;', 'int bpf_jit_harden   __read_mostly = 1;')
-          TUNE
-          scripts/config --file out/.config -e NET_SCH_CAKE -e NET_SCH_FQ_CODEL -e NET_SCH_FQ -e NET_SCH_DEFAULT -d DEFAULT_PFIFO_FAST -e DEFAULT_FQ -e FUSE_BPF -e TCP_CONG_BBR3 -e RANDOMIZE_KSTACK_OFFSET_DEFAULT -d ZRAM_DEF_COMP_LZORLE -e ZRAM_DEF_COMP_LZ4
-          # Ptrace leak: stale ptrace_message exposes the zygote tracer's event data.
-          # Take only the files changed by upstream Linux 336d4b814bf0. The extra
-          # kernel/ptrace.c hunks make PTRACE_GETEVENTMSG always return 0.
-          kp=https://raw.githubusercontent.com/WildKernels/kernel_patches/7f5ba866e73342202c57ab5ad5f158dc293a504b
-          patchfile="$GITHUB_WORKSPACE/ptrace.patch"
-          curl -fsSL --retry 3 "$kp/gki_ptrace.patch" -o "$patchfile"
-          echo "1c56885c34355425c4b15d6b9986047a49b0e09af429dcca00d0c4c13e8d89b0  $patchfile" | sha256sum -c -
-          git apply --check --exclude=kernel/ptrace.c "$patchfile"
-          git apply --whitespace=nowarn --exclude=kernel/ptrace.c "$patchfile"
-          grep -Fq 'current->ptrace_message = message;' kernel/signal.c
-          grep -Fq 'current->ptrace_message = 0;' kernel/signal.c
-          # Unicode bypass: zero-width characters must not be ignored in path lookups.
-          patchfile="$GITHUB_WORKSPACE/unicode.patch"
-          curl -fsSL --retry 3 "$kp/common/unicode_bypass_fix_6.1-.patch" -o "$patchfile"
-          echo "3d1abd5e9666d15e415acb058ba260b007bc94f777539bbcb284e9cca41fccb9  $patchfile" | sha256sum -c -
-          # Existing emoji filenames need the f2fs linear lookup fallback.
-          grep -Fq f2fs_should_fallback_to_linear fs/f2fs/dir.c
-          git apply --check "$patchfile"
-          git apply --whitespace=nowarn "$patchfile"
-          grep -Fq "if (*LEAF_STR(leaf) == '\0') {" fs/unicode/utf8-norm.c
-          # Local CPU and I/O access policy. Never load a runtime patch.
-          python3 - <<'PRIVACY'
-          from pathlib import Path
-          import re
-          # Local static access control only. No upstream fgetpriority module or runtime hooks.
-          p = Path('init/Kconfig')
-          text = p.read_text()
-          assert 'config FGETPRIORITY' not in text
-          pos = text.index('config CC_VERSION_TEXT\n')
-          p.write_text(text[:pos] + """config FGETPRIORITY
-              bool "Aston local cross-app priority permission check"
-              depends on ANDROID && MULTIUSER
-              default n
-              help
-                Deny UID-based CPU or I/O priority access from regular and isolated
-                Android apps to other ordinary app UIDs. Return EACCES before any
-                task lookup. This is a local access check, independent of the
-                standalone FGetPriority module.
-
-          """ + text[pos:])
-          header = Path('include/linux/aston_priority_access.h')
-          assert not header.exists()
-          header.write_text("""/* SPDX-License-Identifier: GPL-2.0-only */
-          #ifndef _LINUX_ASTON_PRIORITY_ACCESS_H
-          #define _LINUX_ASTON_PRIORITY_ACCESS_H
-          #include <linux/cred.h>
-          #include <linux/errno.h>
-          #include <linux/uidgid.h>
-
-          /* AOSP AID_USER_OFFSET, AID_APP_START and AID_APP_END. */
-          static inline bool aston_ordinary_app(unsigned int app_id)
-          {
-              return app_id >= 10000U && app_id <= 19999U;
-          }
-
-          static inline bool aston_priority_denied(int who)
-          {
-              kuid_t caller, target;
-              unsigned int caller_id;
-
-              if (!IS_ENABLED(CONFIG_FGETPRIORITY) || who <= 0)
-                  return false;
-              caller = current_uid();
-              caller_id = __kuid_val(caller) % 100000U;
-              /* App zygote and regular isolated UIDs occupy 90000 through 99999. */
-              if (!aston_ordinary_app(caller_id) && caller_id < 90000U)
-                  return false;
-              target = make_kuid(current_user_ns(), who);
-              return uid_valid(target) && !uid_eq(caller, target) &&
-                     aston_ordinary_app(__kuid_val(target) % 100000U);
-          }
-          #endif
-          """)
-          for file, calls, selector in [
-                  ('kernel/sys.c', ('setpriority', 'getpriority'), 'PRIO_USER'),
-                  ('block/ioprio.c', ('ioprio_set', 'ioprio_get'), 'IOPRIO_WHO_USER')]:
-              path = Path(file)
-              src = path.read_text()
-              anchor = '#include <linux/cred.h>\n'
-              assert src.count(anchor) == 1
-              src = src.replace(anchor, anchor + '#include <linux/aston_priority_access.h>\n')
-              for call in calls:
-                  start, = [m.start() for m in re.finditer(r'^SYSCALL_DEFINE[23]\(' + call + ',', src, re.M)]
-                  end = src.index('\n}', start)
-                  lock = src.index('\trcu_read_lock();', start, end)
-                  assert 'case ' + selector + ':' in src[lock:end]
-                  assert 'find_user(' not in src[start:lock]
-                  check = ('\tif (which == ' + selector + ' && aston_priority_denied(who))\n'
-                           '\t\treturn -EACCES;\n\n')
-                  src = src[:lock] + check + src[lock:]
-              assert src.count('aston_priority_denied(who)') == 2
-              path.write_text(src)
-          PRIVACY
-          scripts/config --file out/.config -e FGETPRIORITY
-          # Pin every additional source, download to temporary storage and verify before use.
-          test "$NET_EXTRAS" = true || { echo 'Run 16 requires IPSet and IPv6 NAT.'; exit 1; }
-          extras=$(mktemp -d)
-          trap 'rm -rf -- "$extras"' EXIT
-          wild=https://raw.githubusercontent.com/WildKernels/kernel_patches/340becc1f323aa8446670c82ccb4a9fc1091ba22/common
-          fetch_verified() {
-              curl --proto '=https' --proto-redir '=https' --retry 4 -fsSL --max-time 120 "$1" -o "$extras/$2"
-              echo "$3  $extras/$2" | sha256sum -c -
-          }
-          fetch_verified "$wild/adios/adios_ioscheduler_5.15.patch" adios 2063e6545e23849f590615ffbdb633fdab576c13ebcba8d34475f683193bf34d
-          fetch_verified "$wild/ntsync/ntsync_compat_android13-5.15.patch" compat 07ecf8dd273d21f0fc716064e823b1c87bfbe16ccc87455ec1bd79014c0ee2c4
-          fetch_verified "$wild/ntsync/ntsync_base.patch" ntsync 3f43fff167ecbfdd4ef01321db41e042e33db01b2c645c7d8e01bb4abf1ccdd3
-          fetch_verified https://codeload.github.com/vc-teahouse/Baseband-guard/tar.gz/48d9fdea643bcb41d204541400e9d8656b97a54f bbg 7345d95042796c1ad6c5f3c26f5f87d607b87184d284b4207675f8c9130b7383
-          # Adapt the elevator hunk to the pinned 5.15.227 tree and retain its fallback policy.
-          git apply --whitespace=nowarn --exclude=block/elevator.c "$extras/adios"
-          echo 'e7cc292b6bf2f29d61d6cf0c67f5cff95f414cb214a2be18bc84df55d0ffa0a2  block/adios.c' | sha256sum -c -
-          python3 - <<'ADIOS_DEFAULT'
-          from pathlib import Path
-          import hashlib
-          p = Path("block/elevator.c")
-          if hashlib.sha256(p.read_bytes()).hexdigest() != '7b58d5f6951b6c3e0fb4edcf0ad0605c6852cc3c0e1f9de3fb716655b4eef9e4':
-              raise SystemExit("Unexpected Aston block/elevator.c revision")
-          s = p.read_text()
-          at = s.index('/*\n * For single queue devices, default to using mq-deadline.')
-          end = s.index('static struct elevator_type *elevator_get_default(', at)
-          s = s[:at] + '/* Prefer ADIOS on eligible queues. Keep the original policy as fallback. */\n' + s[end:]
-          at = s.index('\tif (q->nr_hw_queues != 1 &&', at)
-          s = s[:at] + """\tif (IS_ENABLED(CONFIG_MQ_IOSCHED_DEFAULT_ADIOS)) {
-          \t\tstruct elevator_type *e = elevator_get(q, "adios", false);
-
-          \t\tif (e)
-          \t\t\treturn e;
-          \t}
-
-          """ + s[at:]
-          p.write_text(s)
-          ADIOS_DEFAULT
-          echo 'fa1beb4e7080fd988694f0dad02d7c5316e8e0ec26f908f2fd1d66e1950fb04f  block/elevator.c' | sha256sum -c -
-          git apply --whitespace=nowarn "$extras/compat"
-          git apply --whitespace=nowarn "$extras/ntsync"
-          # Leave device permissions to Android. No delayed worker or GPU label override.
-          python3 - <<'NORMAL_NTSYNC'
-          from pathlib import Path
-          import hashlib
-          p=Path('drivers/misc/ntsync.c')
-          s=p.read_text()
-          s=s[:s.index('#include <linux/delay.h>')] + '\n' + s[s.index('#define NTSYNC_NAME'):]
-          s=s.replace('static struct delayed_work ntsync_perm_work;\n\n','')
-          s=s[:s.index('static void ntsync_fix_perms_worker')] + s[s.index('static const struct file_operations ntsync_fops = {'):]
-          s=s[:s.index('\t.mode\t\t= 0666,')] + '};\nmodule_misc_device(ntsync_misc);\n\n' + s[s.index('MODULE_AUTHOR('):]
-          assert not any(k in s for k in ['0666','xattr','perm_work','KERNEL_VERSION','gpu_device','inode->i_mode'])
-          assert s.count('module_misc_device(')==1
-          s=s.replace('#include <linux/anon_inodes.h>', '#include <linux/anon_inodes.h>\n#include <linux/uaccess.h>')
-          h=Path('include/uapi/linux/ntsync.h')
-          h.write_text(h.read_text().replace('#include <linux/types.h>', '#include <linux/types.h>\n#include <linux/ioctl.h>'))
-          p.write_text(s)
-          print(hashlib.sha256(p.read_bytes()).hexdigest())
-          NORMAL_NTSYNC
-          echo '7f1002cefee8d448f7f6506e916b1735940f7b9f4321bbfe41d37b57e2722368  drivers/misc/ntsync.c' | sha256sum -c -
-          # Integrate BBG via the kernel's standard LSM API with its own credential blob.
-          grep -Fq '#define DEFINE_LSM(lsm)' include/linux/lsm_hooks.h
-          mkdir security/baseband-guard
-          tar -xzf "$extras/bbg" --strip-components=1 -C security/baseband-guard
-          printf '\nobj-$(CONFIG_BBG) += baseband-guard/\n' >> security/Makefile
-          printf '\nsource "security/baseband-guard/Kconfig"\n' >> security/Kconfig
-          python3 - <<'FIX_BBG'
-          from pathlib import Path
-          p=Path('security/baseband-guard/Makefile')
-          s=p.read_text()
-          # Avoid build-time git/network discovery inside the parent kernel tree.
-          s=s[:s.index('GIT_BIN :=')] + 'REPO_LINK := https://github.com/vc-teahouse/Baseband-guard\nCOMMIT_SHA := 48d9fdea-aston\n' + s[s.index('ifeq ($(shell grep -q "file_ioctl_compat"'):]
-          p.write_text(s)
-          p=p.with_name('kernel_compat.h')
-          s=p.read_text()
-          guard='    if (IS_ERR(bdev))\n        return false;'
-          assert s.count(guard)==2
-          p.write_text(s.replace(guard,guard.replace('IS_ERR(', 'IS_ERR_OR_NULL(')))
-          p=p.with_name('baseband_guard.c')
-          s=p.read_text()
-          assert s.count('kmalloc(CMD_BUFLEN,')==1
-          s=s.replace('kmalloc(CMD_BUFLEN,','kzalloc(CMD_BUFLEN,')
-          # Revalidate partition names on each protected operation instead of caching
-          # potentially stale device numbers in an unsynchronized hash table.
-          s=s[:s.index('struct device_hash_node {')]+s[s.index('static bool is_zram_device'):]
-          old='allow_has(inode->i_rdev) || reverse_allow_match_and_cache(inode->i_rdev)'
-          assert s.count(old)==3
-          s=s.replace(old, 'bbg_allow_device(inode->i_rdev)')
-          s=s[:s.index('static bool reverse_allow_match_and_cache')] + """static bool bbg_allow_device(dev_t dev)
-          {
-              return dev && (is_zram_device(dev) || is_allowed_partition_dev_resolve(dev));
-          }
-
-          """ + s[s.index('static const char *bbg_file_path'):]
-          p.write_text(s)
-          FIX_BBG
-          scripts/config --file out/.config \
-            -e IP_NF_TARGET_TTL -e IP_NF_MATCH_TTL -e IP6_NF_TARGET_HL -e IP6_NF_MATCH_HL \
-            -e NETFILTER_XT_TARGET_HL -e NETFILTER_XT_MATCH_HL \
-            -e NTSYNC -e MQ_IOSCHED_ADIOS -e MQ_IOSCHED_DEFAULT_ADIOS \
-            -e BBG -d BBG_BLOCK_BOOT -d BBG_BLOCK_RECOVERY \
-            --set-str LSM 'landlock,lockdown,yama,loadpin,safesetid,integrity,selinux,baseband_guard,smack,tomoyo,apparmor,bpf'
-          # Confirm the integrated SUSFS and NoMount revisions.
-          grep -Fq '#define SUSFS_VERSION "v2.4.0"' include/linux/susfs.h
-          test "$(git -C susfs rev-parse HEAD)" = 337dc484ecbb971aa897282b559c5fd76cd9f945
-          test "$(git -C NoMount rev-parse HEAD)" = 76dd549067e6b17eab588fd16cb88984cbe1f517
-          git -C susfs show -s --format='SUSFS %h %cI %s' HEAD
-          git -C NoMount show -s --format='NoMount %h %cI %s' HEAD
-          # Keep SUSFS logging enabled for the pinned revision.
-          # Check the setting after olddefconfig and again in the final configuration.
-          for feature in PRIORITY_UID_FILTER SUS_MAP OPEN_REDIRECT HIDE_KSU_SUSFS_SYMBOLS SPOOF_CMDLINE_OR_BOOTCONFIG SPOOF_UNAME SUS_KSTAT SUS_MOUNT SUS_PATH; do
-            grep -Fq "CONFIG_KSU_SUSFS_$feature" fs/susfs.c || { echo "::error::SUSFS source has no $feature"; exit 1; }
-            scripts/config --file out/.config -e "KSU_SUSFS_$feature"
-          done
-          # Symbol hiding must leave the symbol that KPM resolves at boot.
-          if grep -Fq '"sukisu_' scripts/kallsyms.c; then
-            echo "::error::SUSFS symbol hiding would remove SukiSU KPM symbols"
-            exit 1
-          fi
-          # Apply before olddefconfig and before the builder's package verification.
-          scripts/config --file out/.config -d DEFAULT_BBR -e DEFAULT_BBR3 -e TCP_CONG_CUBIC -d MODULE_SIG_SHA1 -e MODULE_SIG_SHA256 -e CRYPTO_SHA1 -e CRYPTO_SHA256
-          # Android reads /proc/config.gz when querying kernel features.
-          # Keep both the embedded config and its procfs interface, as in run 4.
-          # An embedded config alone passed the run 10 audit without procfs access.
-          # Apply before olddefconfig and verify again in the packaged Image.
-          scripts/config --file out/.config \
-            -e IKCONFIG \
-            -e IKCONFIG_PROC \
-            -e KSU_NOPRINTK \
-            -e SECURITY_DMESG_RESTRICT \
-            -e KSU_SUSFS_ENABLE_LOG \
-            -e LOCALVERSION_AUTO --set-str LOCALVERSION "" \
-            -d HZ_250 -e HZ_300 --set-val HZ 300 \
-            -e CC_OPTIMIZE_FOR_PERFORMANCE -d CC_OPTIMIZE_FOR_SIZE -d CC_OPTIMIZE_FOR_PERFORMANCE_O3 \
-            -e LTO_CLANG_FULL -d LTO_CLANG_THIN \
-            -e CRYPTO_LZ4 -e CRYPTO_ZSTD \
-            -e KSU_ENABLE_FULL_UID_CHECKS \
-            -e KSU_HOSTSREDIRECT
-          if [ "$NET_EXTRAS" = true ]; then
-            scripts/config --file out/.config -e IP6_NF_NAT -e IP_SET -e IP_SET_HASH_IP -e IP_SET_HASH_NET -e IP_SET_HASH_IPPORT -e IP_SET_BITMAP_IP -e IP_SET_LIST_SET -e NETFILTER_XT_SET
-          fi
-          python3 - <<'FALLBACK'
-          from pathlib import Path
-          p = Path('net/ipv4/tcp_cong.c')
-          s = p.read_text()
-          old = 'return tcp_set_default_congestion_control(&init_net,\n' + '\t'*6 + '  CONFIG_DEFAULT_TCP_CONG);'
-          if s.count(old) != 1:
-              raise SystemExit("Unexpected 5.15 TCP default initializer")
-          p.write_text(s.replace(old, '''int ret = tcp_set_default_congestion_control(&init_net, CONFIG_DEFAULT_TCP_CONG);
-
-                  if (ret) {
-                          pr_warn("TCP: BBRv3 unavailable, trying BBR\\n");
-                          ret = tcp_set_default_congestion_control(&init_net, "bbr");
-                  }
-                  if (ret) {
-                          pr_warn("TCP: BBR unavailable, trying CUBIC\\n");
-                          ret = tcp_set_default_congestion_control(&init_net, "cubic");
-                  }
-                  return ret;'''))
-          FALLBACK
-          grep -Fx 'BRANCH=android13-5.15' build.config.constants
-          grep -Fq 'KSU_EXPECTED_HASH := 947ae944f3de4ed4c21a7e4f7953ecf351bfa2b36239da37a34111ad29993eef' "$KSU_KERNEL_DIR/Makefile"
-          grep -Eq '^#define KERNEL_SU_UAPI_VERSION +7$' "$KSU_KERNEL_DIR/include/uapi/supercall.h"
-          git diff -- net/ipv4/tcp_cong.c > "$GITHUB_WORKSPACE/tcp-default.patch"
-          GUARD
-          # shellcheck disable=SC2016
-          sed -i '/^make .* olddefconfig$/i bash "$SCRIPT_DIR/bhb.sh"' scripts/compile-kernel.sh
-          # shellcheck disable=SC2016
-          sed -i '/^make .* olddefconfig$/a require_config_enabled out/.config CONFIG_BPF_UNPRIV_DEFAULT_OFF\nrequire_config_enabled out/.config CONFIG_MITIGATE_SPECTRE_BRANCH_HISTORY\nfor feature in ENABLE_LOG PRIORITY_UID_FILTER SUS_MAP OPEN_REDIRECT HIDE_KSU_SUSFS_SYMBOLS SPOOF_CMDLINE_OR_BOOTCONFIG SPOOF_UNAME SUS_KSTAT SUS_MOUNT SUS_PATH; do require_config_enabled out/.config CONFIG_KSU_SUSFS_$feature; done\nrequire_config_enabled out/.config CONFIG_UNICODE\nrequire_config_enabled out/.config CONFIG_KSU_NOPRINTK\nrequire_config_enabled out/.config CONFIG_SECURITY_DMESG_RESTRICT\nrequire_config_enabled out/.config CONFIG_LOCALVERSION_AUTO\nrequire_config_enabled out/.config CONFIG_IKCONFIG\nrequire_config_enabled out/.config CONFIG_IKCONFIG_PROC' scripts/compile-kernel.sh
-          # shellcheck disable=SC2016
-          grep -F 'bash "$SCRIPT_DIR/bhb.sh"' scripts/compile-kernel.sh
-          # Compare all settings with Run 16 after reversing the ADIOS default switch.
-          sed -i '/^make .* olddefconfig$/a python3 "$SCRIPT_DIR/check-aston.py" out/.config' scripts/compile-kernel.sh
-          grep -Fq 'python3 "$SCRIPT_DIR/check-aston.py" out/.config' scripts/compile-kernel.sh
-          bash -n scripts/bhb.sh
-          bash -n scripts/compile-kernel.sh
-          # Preserve the hosted runner flag so compile-kernel.sh applies its Full LTO
-          # memory limit to the compiler while keeping the Actions runner responsive.
-          sed -i 's/^unset GITHUB_ACTIONS RUNNER_ENVIRONMENT /unset GITHUB_ACTIONS /' scripts/build-local.sh
-          grep -q '^unset GITHUB_ACTIONS RESOLVED_SOURCE_FILE ' scripts/build-local.sh
-          bash -n scripts/build-local.sh
           set -euo pipefail
           perf="$RUNNER_TEMP/aston-perf"
           mkdir "$perf"
@@ -1201,6 +866,343 @@ jobs:
           PERF_DATA
           echo "b5ff31eb41eb46234a20b2b87605ded6dddb0b7c1c33ffb493c59ba8fa4d8c0b  $perf.zip" | sha256sum -c -
           unzip -q "$perf.zip" -d "$perf"
+      - name: Build and verify AnyKernel package
+        run: |
+          # shellcheck disable=SC2035,SC2086,SC2046,SC2094,SC2155,SC2164,SC2103,SC2012,SC2002,SC2129,SC2001,SC2015,SC2181,SC2038,SC2044,SC2126,SC2010,SC2006
+          export LOCAL_BUILD_ROOT="$RUNNER_TEMP/oneplus"
+          cat > scripts/check-aston.py <<'VERIFYPROFILE'
+          """Run 16's entire embedded configuration, allowing only the ADIOS default switch."""
+          import sys,hashlib
+          from pathlib import Path
+          data=Path(sys.argv[1]).read_bytes()
+          on=b'CONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y\n'
+          off=b'# CONFIG_MQ_IOSCHED_DEFAULT_ADIOS is not set\n'
+          if data.count(on)!=1 or off in data:
+              sys.exit("ADIOS was not selected as default")
+          if hashlib.sha256(data.replace(on,off)).hexdigest()!='e9e77adf97059c36a25bfbef2af713481f6ae9000fc364f3841962aad6b830e1':
+              sys.exit("Unexpected configuration difference from the Run 16 Image")
+          print("Matched the full Run 16 configuration except the ADIOS default. SHA256",hashlib.sha256(data).hexdigest())
+          VERIFYPROFILE
+          cat > scripts/bhb.sh <<'GUARD'
+          set -eu
+          file=kernel/bpf/syscall.c
+          echo "c08348bf70524e104ef5ba6df963a4ef14eab14ea2f87c39c9c59d3ecf2059cc  $file" | sha256sum -c -
+          python3 - <<'PYGUARD'
+          from pathlib import Path
+          p = Path('kernel/bpf/syscall.c')
+          s = p.read_text()
+          anchor = 'if (CHECK_ATTR(BPF_PROG_LOAD))'
+          assert s.count(anchor) == 1
+          guard = """/* Keep Android BPF map access separate from loading new programs. */
+          \tif (!bpf_capable()) {
+          \t\tpr_info_once("BPF: denied unprivileged BPF_PROG_LOAD (BHB hardening)\\n");
+          \t\treturn -EPERM;
+          \t}
+
+          \t"""
+          p.write_text(s.replace(anchor, guard + anchor))
+          PYGUARD
+          scripts/config --file out/.config -e BPF_UNPRIV_DEFAULT_OFF -e MITIGATE_SPECTRE_BRANCH_HISTORY
+          git diff -- "$file" > "$GITHUB_WORKSPACE/bhb.patch"
+          # Android 5.15 LTS BBRv3 backport, pinned by source and content.
+          patchfile="$GITHUB_WORKSPACE/bbr3.patch"
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/WildKernels/kernel_patches/7f5ba866e73342202c57ab5ad5f158dc293a504b/common/bbrv3/0001-net-tcp-backport-BBRv3-to-android13-5.15-lts.patch -o "$patchfile"
+          echo "436c4e5a6e9cdc137e9e7440f1ef3a12d8b96f8dea58720f8c2ef861230dbdff  $patchfile" | sha256sum -c -
+          git apply --check "$patchfile"
+          git apply --whitespace=nowarn "$patchfile"
+          python3 - <<'TUNE'
+          from pathlib import Path
+          def change(filename, old, new):
+              p = Path(filename)
+              s = p.read_text()
+              assert s.count(old) == 1, filename
+              p.write_text(s.replace(old, new))
+          # The port allocates congestion state separately. Handle allocation failure.
+          p = 'net/ipv4/tcp_bbr3.c'
+          a = 'static void bbr3_cwnd_event(struct sock *sk, enum tcp_ca_event event)\n{\n\tstruct tcp_sock *tp = tcp_sk(sk);\n\tstruct bbr3 *bbr = bbr3_get_priv(sk);'
+          change(p, a, a + '\n\n\tif (unlikely(!bbr || !bbr->initialized))\n\t\treturn;')
+          change(p, 'bbr = kmalloc(sizeof(struct bbr3), GFP_ATOMIC);', '*bbr3_ptr = NULL;\n\tbbr = kmalloc(sizeof(struct bbr3), GFP_ATOMIC);')
+          a = 'net->ipv4.sysctl_tcp_invalid_ratelimit = HZ/2;'
+          change('net/ipv4/tcp_ipv4.c', a, a + '\n\tnet->ipv4.sysctl_tcp_rfc1337 = 1;')
+          change('kernel/bpf/core.c', 'int bpf_jit_harden   __read_mostly;', 'int bpf_jit_harden   __read_mostly = 1;')
+          TUNE
+          scripts/config --file out/.config -e NET_SCH_CAKE -e NET_SCH_FQ_CODEL -e NET_SCH_FQ -e NET_SCH_DEFAULT -d DEFAULT_PFIFO_FAST -e DEFAULT_FQ -e FUSE_BPF -e TCP_CONG_BBR3 -e RANDOMIZE_KSTACK_OFFSET_DEFAULT -d ZRAM_DEF_COMP_LZORLE -e ZRAM_DEF_COMP_LZ4
+          # Ptrace leak: stale ptrace_message exposes the zygote tracer's event data.
+          # Take only the files changed by upstream Linux 336d4b814bf0. The extra
+          # kernel/ptrace.c hunks make PTRACE_GETEVENTMSG always return 0.
+          kp=https://raw.githubusercontent.com/WildKernels/kernel_patches/7f5ba866e73342202c57ab5ad5f158dc293a504b
+          patchfile="$GITHUB_WORKSPACE/ptrace.patch"
+          curl -fsSL --retry 3 "$kp/gki_ptrace.patch" -o "$patchfile"
+          echo "1c56885c34355425c4b15d6b9986047a49b0e09af429dcca00d0c4c13e8d89b0  $patchfile" | sha256sum -c -
+          git apply --check --exclude=kernel/ptrace.c "$patchfile"
+          git apply --whitespace=nowarn --exclude=kernel/ptrace.c "$patchfile"
+          grep -Fq 'current->ptrace_message = message;' kernel/signal.c
+          grep -Fq 'current->ptrace_message = 0;' kernel/signal.c
+          # Unicode bypass: zero-width characters must not be ignored in path lookups.
+          patchfile="$GITHUB_WORKSPACE/unicode.patch"
+          curl -fsSL --retry 3 "$kp/common/unicode_bypass_fix_6.1-.patch" -o "$patchfile"
+          echo "3d1abd5e9666d15e415acb058ba260b007bc94f777539bbcb284e9cca41fccb9  $patchfile" | sha256sum -c -
+          # Existing emoji filenames need the f2fs linear lookup fallback.
+          grep -Fq f2fs_should_fallback_to_linear fs/f2fs/dir.c
+          git apply --check "$patchfile"
+          git apply --whitespace=nowarn "$patchfile"
+          grep -Fq "if (*LEAF_STR(leaf) == '\0') {" fs/unicode/utf8-norm.c
+          # Local CPU and I/O access policy. Never load a runtime patch.
+          python3 - <<'PRIVACY'
+          from pathlib import Path
+          import re
+          # Local static access control only. No upstream fgetpriority module or runtime hooks.
+          p = Path('init/Kconfig')
+          text = p.read_text()
+          assert 'config FGETPRIORITY' not in text
+          pos = text.index('config CC_VERSION_TEXT\n')
+          p.write_text(text[:pos] + """config FGETPRIORITY
+              bool "Aston local cross-app priority permission check"
+              depends on ANDROID && MULTIUSER
+              default n
+              help
+                Deny UID-based CPU or I/O priority access from regular and isolated
+                Android apps to other ordinary app UIDs. Return EACCES before any
+                task lookup. This is a local access check, independent of the
+                standalone FGetPriority module.
+
+          """ + text[pos:])
+          header = Path('include/linux/aston_priority_access.h')
+          assert not header.exists()
+          header.write_text("""/* SPDX-License-Identifier: GPL-2.0-only */
+          #ifndef _LINUX_ASTON_PRIORITY_ACCESS_H
+          #define _LINUX_ASTON_PRIORITY_ACCESS_H
+          #include <linux/cred.h>
+          #include <linux/errno.h>
+          #include <linux/uidgid.h>
+
+          /* AOSP AID_USER_OFFSET, AID_APP_START and AID_APP_END. */
+          static inline bool aston_ordinary_app(unsigned int app_id)
+          {
+              return app_id >= 10000U && app_id <= 19999U;
+          }
+
+          static inline bool aston_priority_denied(int who)
+          {
+              kuid_t caller, target;
+              unsigned int caller_id;
+
+              if (!IS_ENABLED(CONFIG_FGETPRIORITY) || who <= 0)
+                  return false;
+              caller = current_uid();
+              caller_id = __kuid_val(caller) % 100000U;
+              /* App zygote and regular isolated UIDs occupy 90000 through 99999. */
+              if (!aston_ordinary_app(caller_id) && caller_id < 90000U)
+                  return false;
+              target = make_kuid(current_user_ns(), who);
+              return uid_valid(target) && !uid_eq(caller, target) &&
+                     aston_ordinary_app(__kuid_val(target) % 100000U);
+          }
+          #endif
+          """)
+          for file, calls, selector in [
+                  ('kernel/sys.c', ('setpriority', 'getpriority'), 'PRIO_USER'),
+                  ('block/ioprio.c', ('ioprio_set', 'ioprio_get'), 'IOPRIO_WHO_USER')]:
+              path = Path(file)
+              src = path.read_text()
+              anchor = '#include <linux/cred.h>\n'
+              assert src.count(anchor) == 1
+              src = src.replace(anchor, anchor + '#include <linux/aston_priority_access.h>\n')
+              for call in calls:
+                  start, = [m.start() for m in re.finditer(r'^SYSCALL_DEFINE[23]\(' + call + ',', src, re.M)]
+                  end = src.index('\n}', start)
+                  lock = src.index('\trcu_read_lock();', start, end)
+                  assert 'case ' + selector + ':' in src[lock:end]
+                  assert 'find_user(' not in src[start:lock]
+                  check = ('\tif (which == ' + selector + ' && aston_priority_denied(who))\n'
+                           '\t\treturn -EACCES;\n\n')
+                  src = src[:lock] + check + src[lock:]
+              assert src.count('aston_priority_denied(who)') == 2
+              path.write_text(src)
+          PRIVACY
+          scripts/config --file out/.config -e FGETPRIORITY
+          # Pin every additional source, download to temporary storage and verify before use.
+          test "$NET_EXTRAS" = true || { echo 'Run 16 requires IPSet and IPv6 NAT.'; exit 1; }
+          extras=$(mktemp -d)
+          trap 'rm -rf -- "$extras"' EXIT
+          wild=https://raw.githubusercontent.com/WildKernels/kernel_patches/340becc1f323aa8446670c82ccb4a9fc1091ba22/common
+          fetch_verified() {
+              curl --proto '=https' --proto-redir '=https' --retry 4 -fsSL --max-time 120 "$1" -o "$extras/$2"
+              echo "$3  $extras/$2" | sha256sum -c -
+          }
+          fetch_verified "$wild/adios/adios_ioscheduler_5.15.patch" adios 2063e6545e23849f590615ffbdb633fdab576c13ebcba8d34475f683193bf34d
+          fetch_verified "$wild/ntsync/ntsync_compat_android13-5.15.patch" compat 07ecf8dd273d21f0fc716064e823b1c87bfbe16ccc87455ec1bd79014c0ee2c4
+          fetch_verified "$wild/ntsync/ntsync_base.patch" ntsync 3f43fff167ecbfdd4ef01321db41e042e33db01b2c645c7d8e01bb4abf1ccdd3
+          fetch_verified https://codeload.github.com/vc-teahouse/Baseband-guard/tar.gz/48d9fdea643bcb41d204541400e9d8656b97a54f bbg 7345d95042796c1ad6c5f3c26f5f87d607b87184d284b4207675f8c9130b7383
+          # Adapt the elevator hunk to the pinned 5.15.227 tree and retain its fallback policy.
+          git apply --whitespace=nowarn --exclude=block/elevator.c "$extras/adios"
+          echo 'e7cc292b6bf2f29d61d6cf0c67f5cff95f414cb214a2be18bc84df55d0ffa0a2  block/adios.c' | sha256sum -c -
+          python3 - <<'ADIOS_DEFAULT'
+          from pathlib import Path
+          import hashlib
+          p = Path("block/elevator.c")
+          if hashlib.sha256(p.read_bytes()).hexdigest() != '7b58d5f6951b6c3e0fb4edcf0ad0605c6852cc3c0e1f9de3fb716655b4eef9e4':
+              raise SystemExit("Unexpected Aston block/elevator.c revision")
+          s = p.read_text()
+          at = s.index('/*\n * For single queue devices, default to using mq-deadline.')
+          end = s.index('static struct elevator_type *elevator_get_default(', at)
+          s = s[:at] + '/* Prefer ADIOS on eligible queues. Keep the original policy as fallback. */\n' + s[end:]
+          at = s.index('\tif (q->nr_hw_queues != 1 &&', at)
+          s = s[:at] + """\tif (IS_ENABLED(CONFIG_MQ_IOSCHED_DEFAULT_ADIOS)) {
+          \t\tstruct elevator_type *e = elevator_get(q, "adios", false);
+
+          \t\tif (e)
+          \t\t\treturn e;
+          \t}
+
+          """ + s[at:]
+          p.write_text(s)
+          ADIOS_DEFAULT
+          echo 'fa1beb4e7080fd988694f0dad02d7c5316e8e0ec26f908f2fd1d66e1950fb04f  block/elevator.c' | sha256sum -c -
+          git apply --whitespace=nowarn "$extras/compat"
+          git apply --whitespace=nowarn "$extras/ntsync"
+          # Leave device permissions to Android. No delayed worker or GPU label override.
+          python3 - <<'NORMAL_NTSYNC'
+          from pathlib import Path
+          import hashlib
+          p=Path('drivers/misc/ntsync.c')
+          s=p.read_text()
+          s=s[:s.index('#include <linux/delay.h>')] + '\n' + s[s.index('#define NTSYNC_NAME'):]
+          s=s.replace('static struct delayed_work ntsync_perm_work;\n\n','')
+          s=s[:s.index('static void ntsync_fix_perms_worker')] + s[s.index('static const struct file_operations ntsync_fops = {'):]
+          s=s[:s.index('\t.mode\t\t= 0666,')] + '};\nmodule_misc_device(ntsync_misc);\n\n' + s[s.index('MODULE_AUTHOR('):]
+          assert not any(k in s for k in ['0666','xattr','perm_work','KERNEL_VERSION','gpu_device','inode->i_mode'])
+          assert s.count('module_misc_device(')==1
+          s=s.replace('#include <linux/anon_inodes.h>', '#include <linux/anon_inodes.h>\n#include <linux/uaccess.h>')
+          h=Path('include/uapi/linux/ntsync.h')
+          h.write_text(h.read_text().replace('#include <linux/types.h>', '#include <linux/types.h>\n#include <linux/ioctl.h>'))
+          p.write_text(s)
+          print(hashlib.sha256(p.read_bytes()).hexdigest())
+          NORMAL_NTSYNC
+          echo '7f1002cefee8d448f7f6506e916b1735940f7b9f4321bbfe41d37b57e2722368  drivers/misc/ntsync.c' | sha256sum -c -
+          # Integrate BBG via the kernel's standard LSM API with its own credential blob.
+          grep -Fq '#define DEFINE_LSM(lsm)' include/linux/lsm_hooks.h
+          mkdir security/baseband-guard
+          tar -xzf "$extras/bbg" --strip-components=1 -C security/baseband-guard
+          printf '\nobj-$(CONFIG_BBG) += baseband-guard/\n' >> security/Makefile
+          printf '\nsource "security/baseband-guard/Kconfig"\n' >> security/Kconfig
+          python3 - <<'FIX_BBG'
+          from pathlib import Path
+          p=Path('security/baseband-guard/Makefile')
+          s=p.read_text()
+          # Avoid build-time git/network discovery inside the parent kernel tree.
+          s=s[:s.index('GIT_BIN :=')] + 'REPO_LINK := https://github.com/vc-teahouse/Baseband-guard\nCOMMIT_SHA := 48d9fdea-aston\n' + s[s.index('ifeq ($(shell grep -q "file_ioctl_compat"'):]
+          p.write_text(s)
+          p=p.with_name('kernel_compat.h')
+          s=p.read_text()
+          guard='    if (IS_ERR(bdev))\n        return false;'
+          assert s.count(guard)==2
+          p.write_text(s.replace(guard,guard.replace('IS_ERR(', 'IS_ERR_OR_NULL(')))
+          p=p.with_name('baseband_guard.c')
+          s=p.read_text()
+          assert s.count('kmalloc(CMD_BUFLEN,')==1
+          s=s.replace('kmalloc(CMD_BUFLEN,','kzalloc(CMD_BUFLEN,')
+          # Revalidate partition names on each protected operation instead of caching
+          # potentially stale device numbers in an unsynchronized hash table.
+          s=s[:s.index('struct device_hash_node {')]+s[s.index('static bool is_zram_device'):]
+          old='allow_has(inode->i_rdev) || reverse_allow_match_and_cache(inode->i_rdev)'
+          assert s.count(old)==3
+          s=s.replace(old, 'bbg_allow_device(inode->i_rdev)')
+          s=s[:s.index('static bool reverse_allow_match_and_cache')] + """static bool bbg_allow_device(dev_t dev)
+          {
+              return dev && (is_zram_device(dev) || is_allowed_partition_dev_resolve(dev));
+          }
+
+          """ + s[s.index('static const char *bbg_file_path'):]
+          p.write_text(s)
+          FIX_BBG
+          scripts/config --file out/.config \
+            -e IP_NF_TARGET_TTL -e IP_NF_MATCH_TTL -e IP6_NF_TARGET_HL -e IP6_NF_MATCH_HL \
+            -e NETFILTER_XT_TARGET_HL -e NETFILTER_XT_MATCH_HL \
+            -e NTSYNC -e MQ_IOSCHED_ADIOS -e MQ_IOSCHED_DEFAULT_ADIOS \
+            -e BBG -d BBG_BLOCK_BOOT -d BBG_BLOCK_RECOVERY \
+            --set-str LSM 'landlock,lockdown,yama,loadpin,safesetid,integrity,selinux,baseband_guard,smack,tomoyo,apparmor,bpf'
+          # Confirm the integrated SUSFS and NoMount revisions.
+          grep -Fq '#define SUSFS_VERSION "v2.4.0"' include/linux/susfs.h
+          test "$(git -C susfs rev-parse HEAD)" = 337dc484ecbb971aa897282b559c5fd76cd9f945
+          test "$(git -C NoMount rev-parse HEAD)" = 76dd549067e6b17eab588fd16cb88984cbe1f517
+          git -C susfs show -s --format='SUSFS %h %cI %s' HEAD
+          git -C NoMount show -s --format='NoMount %h %cI %s' HEAD
+          # Keep SUSFS logging enabled for the pinned revision.
+          # Check the setting after olddefconfig and again in the final configuration.
+          for feature in PRIORITY_UID_FILTER SUS_MAP OPEN_REDIRECT HIDE_KSU_SUSFS_SYMBOLS SPOOF_CMDLINE_OR_BOOTCONFIG SPOOF_UNAME SUS_KSTAT SUS_MOUNT SUS_PATH; do
+            grep -Fq "CONFIG_KSU_SUSFS_$feature" fs/susfs.c || { echo "::error::SUSFS source has no $feature"; exit 1; }
+            scripts/config --file out/.config -e "KSU_SUSFS_$feature"
+          done
+          # Symbol hiding must leave the symbol that KPM resolves at boot.
+          if grep -Fq '"sukisu_' scripts/kallsyms.c; then
+            echo "::error::SUSFS symbol hiding would remove SukiSU KPM symbols"
+            exit 1
+          fi
+          # Apply before olddefconfig and before the builder's package verification.
+          scripts/config --file out/.config -d DEFAULT_BBR -e DEFAULT_BBR3 -e TCP_CONG_CUBIC -d MODULE_SIG_SHA1 -e MODULE_SIG_SHA256 -e CRYPTO_SHA1 -e CRYPTO_SHA256
+          # Android reads /proc/config.gz when querying kernel features.
+          # Keep both the embedded config and its procfs interface, as in run 4.
+          # An embedded config alone passed the run 10 audit without procfs access.
+          # Apply before olddefconfig and verify again in the packaged Image.
+          scripts/config --file out/.config \
+            -e IKCONFIG \
+            -e IKCONFIG_PROC \
+            -e KSU_NOPRINTK \
+            -e SECURITY_DMESG_RESTRICT \
+            -e KSU_SUSFS_ENABLE_LOG \
+            -e LOCALVERSION_AUTO --set-str LOCALVERSION "" \
+            -d HZ_250 -e HZ_300 --set-val HZ 300 \
+            -e CC_OPTIMIZE_FOR_PERFORMANCE -d CC_OPTIMIZE_FOR_SIZE -d CC_OPTIMIZE_FOR_PERFORMANCE_O3 \
+            -e LTO_CLANG_FULL -d LTO_CLANG_THIN \
+            -e CRYPTO_LZ4 -e CRYPTO_ZSTD \
+            -e KSU_ENABLE_FULL_UID_CHECKS \
+            -e KSU_HOSTSREDIRECT
+          if [ "$NET_EXTRAS" = true ]; then
+            scripts/config --file out/.config -e IP6_NF_NAT -e IP_SET -e IP_SET_HASH_IP -e IP_SET_HASH_NET -e IP_SET_HASH_IPPORT -e IP_SET_BITMAP_IP -e IP_SET_LIST_SET -e NETFILTER_XT_SET
+          fi
+          python3 - <<'FALLBACK'
+          from pathlib import Path
+          p = Path('net/ipv4/tcp_cong.c')
+          s = p.read_text()
+          old = 'return tcp_set_default_congestion_control(&init_net,\n' + '\t'*6 + '  CONFIG_DEFAULT_TCP_CONG);'
+          if s.count(old) != 1:
+              raise SystemExit("Unexpected 5.15 TCP default initializer")
+          p.write_text(s.replace(old, '''int ret = tcp_set_default_congestion_control(&init_net, CONFIG_DEFAULT_TCP_CONG);
+
+                  if (ret) {
+                          pr_warn("TCP: BBRv3 unavailable, trying BBR\\n");
+                          ret = tcp_set_default_congestion_control(&init_net, "bbr");
+                  }
+                  if (ret) {
+                          pr_warn("TCP: BBR unavailable, trying CUBIC\\n");
+                          ret = tcp_set_default_congestion_control(&init_net, "cubic");
+                  }
+                  return ret;'''))
+          FALLBACK
+          grep -Fx 'BRANCH=android13-5.15' build.config.constants
+          grep -Fq 'KSU_EXPECTED_HASH := 947ae944f3de4ed4c21a7e4f7953ecf351bfa2b36239da37a34111ad29993eef' "$KSU_KERNEL_DIR/Makefile"
+          grep -Eq '^#define KERNEL_SU_UAPI_VERSION +7$' "$KSU_KERNEL_DIR/include/uapi/supercall.h"
+          git diff -- net/ipv4/tcp_cong.c > "$GITHUB_WORKSPACE/tcp-default.patch"
+          GUARD
+          # shellcheck disable=SC2016
+          sed -i '/^make .* olddefconfig$/i bash "$SCRIPT_DIR/bhb.sh"' scripts/compile-kernel.sh
+          # shellcheck disable=SC2016
+          sed -i '/^make .* olddefconfig$/a require_config_enabled out/.config CONFIG_BPF_UNPRIV_DEFAULT_OFF\nrequire_config_enabled out/.config CONFIG_MITIGATE_SPECTRE_BRANCH_HISTORY\nfor feature in ENABLE_LOG PRIORITY_UID_FILTER SUS_MAP OPEN_REDIRECT HIDE_KSU_SUSFS_SYMBOLS SPOOF_CMDLINE_OR_BOOTCONFIG SPOOF_UNAME SUS_KSTAT SUS_MOUNT SUS_PATH; do require_config_enabled out/.config CONFIG_KSU_SUSFS_$feature; done\nrequire_config_enabled out/.config CONFIG_UNICODE\nrequire_config_enabled out/.config CONFIG_KSU_NOPRINTK\nrequire_config_enabled out/.config CONFIG_SECURITY_DMESG_RESTRICT\nrequire_config_enabled out/.config CONFIG_LOCALVERSION_AUTO\nrequire_config_enabled out/.config CONFIG_IKCONFIG\nrequire_config_enabled out/.config CONFIG_IKCONFIG_PROC' scripts/compile-kernel.sh
+          # shellcheck disable=SC2016
+          grep -F 'bash "$SCRIPT_DIR/bhb.sh"' scripts/compile-kernel.sh
+          # Compare all settings with Run 16 after reversing the ADIOS default switch.
+          sed -i "/^make .* olddefconfig\$/a python3 \"\$SCRIPT_DIR/check-aston.py\" out/.config" scripts/compile-kernel.sh
+          grep -Fq "python3 \"\$SCRIPT_DIR/check-aston.py\" out/.config" scripts/compile-kernel.sh
+          bash -n scripts/bhb.sh
+          bash -n scripts/compile-kernel.sh
+          # Preserve the hosted runner flag so compile-kernel.sh applies its Full LTO
+          # memory limit to the compiler while keeping the Actions runner responsive.
+          sed -i 's/^unset GITHUB_ACTIONS RUNNER_ENVIRONMENT /unset GITHUB_ACTIONS /' scripts/build-local.sh
+          grep -q '^unset GITHUB_ACTIONS RESOLVED_SOURCE_FILE ' scripts/build-local.sh
+          bash -n scripts/build-local.sh
+          set -euo pipefail
+          perf="$RUNNER_TEMP/aston-perf"
           export ASTON_PERF="$perf"
           python3 - <<'ASTON_HOOK'
           from pathlib import Path
@@ -1524,10 +1526,12 @@ jobs:
                   raise SystemExit("Corrupt recovery ZIP")
           PY
           echo "file=$file" >> "$GITHUB_OUTPUT"
-          echo 'Aston performance candidate based on Run 17 with Nova UAPI 7 backport. Matching manager and daemon required. APK not included. Includes IPv4 TTL and IPv6 hop-limit support without automatic rules, policy-managed NTSync, ADIOS as the default on eligible queues, and Baseband Guard. Device testing required.' >> "$GITHUB_STEP_SUMMARY"
-          echo "### Recovery installer for Aston 20261228" >> "$GITHUB_STEP_SUMMARY"
-          echo "Download **$file** individually. Do not flash the support bundle or Download all archive." >> "$GITHUB_STEP_SUMMARY"
-          echo "SHA-256: $(sha256sum "$file" | cut -d ' ' -f 1)" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo 'Aston performance candidate based on Run 17 with Nova UAPI 7 backport. Matching manager and daemon required. APK not included. Includes IPv4 TTL and IPv6 hop-limit support without automatic rules, policy-managed NTSync, ADIOS as the default on eligible queues, and Baseband Guard. Device testing required.'
+            echo "### Recovery installer for Aston 20261228"
+            echo "Download **$file** individually. Do not flash the support bundle or Download all archive."
+            echo "SHA-256: $(sha256sum "$file" | cut -d ' ' -f 1)"
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload matched manager ZIP separately
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
